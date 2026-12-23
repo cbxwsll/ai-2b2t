@@ -4,10 +4,7 @@ const XAERO_COLORS = ['#ffffff', '#ff9d3b', '#ffd83d', '#b8ff5c', '#50ff6d', '#3
 const DIM_LABEL = { 'minecraft:overworld': '主世界', 'minecraft:the_nether': '下界', 'minecraft:the_end': '末地' };
 const DIMENSIONS = ['minecraft:overworld', 'minecraft:the_nether', 'minecraft:the_end'];
 const STEP_CANDIDATES = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000, 1000000];
-const MIN_SCALE = 0.005;
-const MAX_SCALE = 256;
 const DEFAULT_SCALE = 4;
-const SCALE_SLIDER_STEPS = 1000;
 const LAST_POS_KEY = 'ai2b2t.lastPositions.v1';
 
 const state = {
@@ -46,16 +43,16 @@ function rememberPosition(accountId, pos) {
     saveLastPositions();
   }
 }
-function scaleToSlider(scale) {
-  return Math.round(SCALE_SLIDER_STEPS * Math.log(scale / MIN_SCALE) / Math.log(MAX_SCALE / MIN_SCALE));
-}
-function sliderToScale(value) {
-  return MIN_SCALE * Math.pow(MAX_SCALE / MIN_SCALE, Number(value) / SCALE_SLIDER_STEPS);
-}
 function formatScale(scale) {
+  if (!Number.isFinite(scale) || scale <= 0) return '—';
+  if (scale >= 1000 || scale < 0.001) return scale.toExponential(2);
   if (scale >= 10) return scale.toFixed(1);
   if (scale >= 1) return scale.toFixed(2);
   return scale.toFixed(3);
+}
+function parseScale(text) {
+  const value = Number(String(text).trim());
+  return Number.isFinite(value) && value > 0 ? value : null;
 }
 function viewPosition(view) {
   return view.obs?.position || view.lastPos || null;
@@ -264,7 +261,6 @@ function renderWaypoints(snap) {
       view.follow = false;
       view.view.cx = Number(w.x) || 0;
       view.view.cz = Number(w.z) || 0;
-      view.view.scale = Math.max(DEFAULT_SCALE, Math.min(MAX_SCALE, view.view.scale));
       syncViewControls(view);
       renderWaypoints(state.snapshot);
       drawView(view);
@@ -296,7 +292,7 @@ function createView(accountId) {
     dimSelect: null,
     followBtn: null,
     centerBtn: null,
-    scaleRange: null,
+    scaleInput: null,
     scaleLabel: null,
     cursorEl: null,
   };
@@ -360,21 +356,25 @@ function buildPane(view) {
   zoomIn.type = 'button';
   zoomIn.title = '放大';
   zoomIn.addEventListener('click', () => zoomView(view, 1.25));
-  const range = el('input');
-  range.type = 'range';
-  range.min = '0';
-  range.max = String(SCALE_SLIDER_STEPS);
-  range.step = '1';
-  range.value = String(scaleToSlider(DEFAULT_SCALE));
-  range.title = '缩放（像素/格）';
-  range.addEventListener('input', () => {
-    view.view.scale = clampScale(sliderToScale(range.value));
-    view.follow = false;
+  const scaleInput = el('input', 'pane-scale-input');
+  scaleInput.type = 'number';
+  scaleInput.step = 'any';
+  scaleInput.value = String(DEFAULT_SCALE);
+  scaleInput.title = '缩放（像素/格）：可手动输入任意正数，滚轮/± 也不设上下限';
+  scaleInput.addEventListener('change', () => {
+    const next = parseScale(scaleInput.value);
+    if (next !== null) {
+      view.view.scale = next;
+      view.follow = false;
+    }
     syncViewControls(view);
     drawView(view);
   });
+  scaleInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') scaleInput.blur();
+  });
   const scaleLabel = el('span', 'pane-scale mono muted', `${formatScale(DEFAULT_SCALE)} px/格`);
-  controls.append(follow, center, zoomOut, range, zoomIn, scaleLabel);
+  controls.append(follow, center, zoomOut, zoomIn, scaleInput, scaleLabel);
   head.append(title, pos, dim, controls);
 
   const wrap = el('div', 'canvas-wrap');
@@ -394,7 +394,7 @@ function buildPane(view) {
   view.dimSelect = dim;
   view.followBtn = follow;
   view.centerBtn = center;
-  view.scaleRange = range;
+  view.scaleInput = scaleInput;
   view.scaleLabel = scaleLabel;
   view.cursorEl = cursor;
 
@@ -429,10 +429,6 @@ function buildPane(view) {
   new ResizeObserver(() => drawView(view)).observe(canvas);
 }
 
-function clampScale(s) {
-  return Math.max(MIN_SCALE, Math.min(MAX_SCALE, Number.isFinite(s) ? s : DEFAULT_SCALE));
-}
-
 function zoomView(view, factor, px = null, py = null) {
   const rect = view.canvas.getBoundingClientRect();
   const W = rect.width; const H = rect.height;
@@ -440,7 +436,8 @@ function zoomView(view, factor, px = null, py = null) {
   const cy = py === null ? H / 2 : py;
   const wx = view.view.cx + (cx - W / 2) / view.view.scale;
   const wz = view.view.cz + (cy - H / 2) / view.view.scale;
-  const ns = clampScale(view.view.scale * factor);
+  const ns = view.view.scale * factor;
+  if (!Number.isFinite(ns) || ns <= 0) return;
   view.view.cx = wx - (cx - W / 2) / ns;
   view.view.cz = wz - (cy - H / 2) / ns;
   view.view.scale = ns;
@@ -467,7 +464,9 @@ function syncViewControls(view) {
   view.followBtn.title = pos ? '回到机器人并跟随' : '机器人不在线，且没有上次位置';
   view.centerBtn.disabled = !pos;
   view.centerBtn.title = pos ? '定位到机器人' : '机器人不在线，且没有上次位置';
-  view.scaleRange.value = String(scaleToSlider(view.view.scale));
+  if (document.activeElement !== view.scaleInput) {
+    view.scaleInput.value = String(Number(view.view.scale.toPrecision(8)));
+  }
   view.scaleLabel.textContent = `${formatScale(view.view.scale)} px/格`;
   view.pane.classList.toggle('active', state.snapshot?.selectedAccountId === view.accountId);
 }
