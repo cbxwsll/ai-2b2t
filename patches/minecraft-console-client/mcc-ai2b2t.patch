@@ -3255,7 +3255,7 @@ index 84305e34..6f7eeeaa 100644
      public object ChangeHotbarSlot(int slot)
      {
 diff --git a/MinecraftClient/Protocol/Handlers/Protocol18.cs b/MinecraftClient/Protocol/Handlers/Protocol18.cs
-index e0508513..058f0b68 100644
+index e0508513..06e06e1c 100644
 --- a/MinecraftClient/Protocol/Handlers/Protocol18.cs
 +++ b/MinecraftClient/Protocol/Handlers/Protocol18.cs
 @@ -100,6 +100,11 @@ namespace MinecraftClient.Protocol.Handlers
@@ -3270,7 +3270,16 @@ index e0508513..058f0b68 100644
          private bool lastSentHorizontalCollision;
          private int positionReminder;
          private long chunkBatchStartTime;
-@@ -1395,7 +1400,7 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -925,6 +930,8 @@ namespace MinecraftClient.Protocol.Handlers
+                                                 World.SetDimension(dimensionTypeName!);
+                                                 break;
+                                         }
++                                        var joinedDimension = World.GetDimension();
++                                        log.Debug($"Dimension {joinedDimension.Name}: minY={joinedDimension.minY} height={joinedDimension.height} maxY={joinedDimension.maxY}");
+                                     }
+ 
+                                     break;
+@@ -1395,7 +1402,7 @@ namespace MinecraftClient.Protocol.Handlers
                          var sourceCauseId = dataTypes.ReadNextVarInt(packetData);
                          var sourceDirectId = dataTypes.ReadNextVarInt(packetData);
  
@@ -3279,7 +3288,7 @@ index e0508513..058f0b68 100644
                          if (dataTypes.ReadNextBool(packetData))
                          {
                              sourcePosition = new Location()
-@@ -1406,7 +1411,7 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -1406,7 +1413,7 @@ namespace MinecraftClient.Protocol.Handlers
                              };
                          }
  
@@ -3288,7 +3297,18 @@ index e0508513..058f0b68 100644
                      }
  
                      break;
-@@ -4140,31 +4145,41 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -1663,7 +1670,10 @@ namespace MinecraftClient.Protocol.Handlers
+ 
+                             var dataSize = dataTypes.ReadNextVarInt(packetData); // Size
+ 
++                            int sectionBytesBefore = packetData.Count;
+                             pTerrain.ProcessChunkColumnData(chunkX, chunkZ, verticalStripBitmask, packetData);
++                            int sectionBytesConsumed = sectionBytesBefore - packetData.Count;
++                            log.Debug($"ChunkData x={chunkX} z={chunkZ} pv={protocolVersion} dataSize={dataSize} consumed={sectionBytesConsumed} remaining={packetData.Count} minY={World.GetDimension().minY} height={World.GetDimension().height}");
+                             ProcessChunkBlockEntityData(chunkX, chunkZ, packetData);
+                             Interlocked.Decrement(ref handler.GetWorld().chunkLoadNotCompleted);
+ 
+@@ -4140,31 +4150,41 @@ namespace MinecraftClient.Protocol.Handlers
              if (protocolVersion < MC_1_17_Version || packetData.Count == 0)
                  return;
  
@@ -3349,7 +3369,7 @@ index e0508513..058f0b68 100644
              }
          }
  
-@@ -5312,6 +5327,9 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -5312,6 +5332,9 @@ namespace MinecraftClient.Protocol.Handlers
          {
              try
              {
@@ -3359,7 +3379,7 @@ index e0508513..058f0b68 100644
                  List<byte> fields = new();
                  fields.AddRange(DataTypes.GetVarInt(PlayerEntityID));
                  fields.AddRange(DataTypes.GetVarInt(ActionID));
-@@ -5499,6 +5517,15 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -5499,6 +5522,15 @@ namespace MinecraftClient.Protocol.Handlers
                  {
                      PacketTypesOut packetType;
                      byte[] payload;

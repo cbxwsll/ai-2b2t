@@ -95,6 +95,9 @@ export function generateMccConfig({ config, account, mcpPort, stateFile, instanc
     'Capabilities = { SessionStatus = true, ChatAndCommands = true, Movement = true, Inventory = true, EntityWorld = true }',
     '',
   ];
+  if (process.env.AI2B2T_MCC_DEBUG === '1') {
+    lines.push('[Logging]', 'DebugMessages = true', '');
+  }
   return lines.join('\n');
 }
 
