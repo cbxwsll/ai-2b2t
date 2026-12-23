@@ -54,7 +54,7 @@ export function generateMccConfig({ config, account, mcpPort, stateFile, instanc
     `Server = { Host = ${tomlString(host)}, Port = ${port} }`,
     '',
     '[Main.Advanced]',
-    'MinecraftVersion = "1.20.4"',
+    'MinecraftVersion = "1.21.10"',
     '# ExitOnFailure makes MCC exit on disconnect/login failure instead of',
     '# waiting for console input; the runner supervises restarts.',
     'ExitOnFailure = true',

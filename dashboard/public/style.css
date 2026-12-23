@@ -178,6 +178,7 @@ button:hover { border-color: var(--accent-2); }
 .map-pane-pos { font-size: 11px; color: var(--muted); }
 .map-pane-controls { margin-left: auto; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .map-pane-controls button { padding: 2px 7px; font-size: 11px; }
+.map-pane-controls button:disabled { opacity: .4; cursor: not-allowed; }
 .map-pane-controls button.active { border-color: var(--accent); color: var(--accent); }
 .map-pane-controls input[type="range"] { width: 86px; }
 .map-pane-controls .pane-scale { min-width: 48px; text-align: right; font-size: 11px; }

@@ -4,9 +4,11 @@ const XAERO_COLORS = ['#ffffff', '#ff9d3b', '#ffd83d', '#b8ff5c', '#50ff6d', '#3
 const DIM_LABEL = { 'minecraft:overworld': '主世界', 'minecraft:the_nether': '下界', 'minecraft:the_end': '末地' };
 const DIMENSIONS = ['minecraft:overworld', 'minecraft:the_nether', 'minecraft:the_end'];
 const STEP_CANDIDATES = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000, 1000000];
-const MIN_SCALE = 0.5;
-const MAX_SCALE = 32;
+const MIN_SCALE = 0.005;
+const MAX_SCALE = 256;
 const DEFAULT_SCALE = 4;
+const SCALE_SLIDER_STEPS = 1000;
+const LAST_POS_KEY = 'ai2b2t.lastPositions.v1';
 
 const state = {
   snapshot: null,
@@ -17,7 +19,47 @@ const state = {
   showWaypoints: true,
   showPlayers: true,
   selectedWaypoint: null,
+  lastPositions: new Map(),
 };
+
+function loadLastPositions() {
+  try {
+    const raw = localStorage.getItem(LAST_POS_KEY);
+    if (!raw) return;
+    const obj = JSON.parse(raw);
+    for (const [id, pos] of Object.entries(obj || {})) {
+      if (pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.z))) state.lastPositions.set(id, pos);
+    }
+  } catch { /* localStorage unavailable */ }
+}
+function saveLastPositions() {
+  try {
+    localStorage.setItem(LAST_POS_KEY, JSON.stringify(Object.fromEntries(state.lastPositions)));
+  } catch { /* localStorage unavailable */ }
+}
+function rememberPosition(accountId, pos) {
+  if (!accountId || !pos) return;
+  const saved = { x: Number(pos.x), y: Number(pos.y), z: Number(pos.z), dimension: pos.dimension || 'minecraft:overworld' };
+  const prev = state.lastPositions.get(accountId);
+  if (!prev || prev.x !== saved.x || prev.y !== saved.y || prev.z !== saved.z || prev.dimension !== saved.dimension) {
+    state.lastPositions.set(accountId, saved);
+    saveLastPositions();
+  }
+}
+function scaleToSlider(scale) {
+  return Math.round(SCALE_SLIDER_STEPS * Math.log(scale / MIN_SCALE) / Math.log(MAX_SCALE / MIN_SCALE));
+}
+function sliderToScale(value) {
+  return MIN_SCALE * Math.pow(MAX_SCALE / MIN_SCALE, Number(value) / SCALE_SLIDER_STEPS);
+}
+function formatScale(scale) {
+  if (scale >= 10) return scale.toFixed(1);
+  if (scale >= 1) return scale.toFixed(2);
+  return scale.toFixed(3);
+}
+function viewPosition(view) {
+  return view.obs?.position || view.lastPos || null;
+}
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -238,6 +280,7 @@ function createView(accountId) {
     accountId,
     account: null,
     obs: null,
+    lastPos: null,
     view: { cx: 0, cz: 0, scale: DEFAULT_SCALE },
     follow: true,
     dimension: 'minecraft:overworld',
@@ -252,6 +295,7 @@ function createView(accountId) {
     titleEl: null,
     dimSelect: null,
     followBtn: null,
+    centerBtn: null,
     scaleRange: null,
     scaleLabel: null,
     cursorEl: null,
@@ -287,19 +331,19 @@ function buildPane(view) {
   const follow = el('button', 'pane-follow active', '跟随');
   follow.type = 'button';
   follow.addEventListener('click', () => {
-    view.follow = !view.follow;
-    if (view.follow && view.obs?.position) {
-      view.dimension = view.obs.position.dimension || view.dimension;
-      view.view.cx = Number(view.obs.position.x);
-      view.view.cz = Number(view.obs.position.z);
-    }
+    const pos = viewPosition(view);
+    if (!pos) return;
+    view.follow = true;
+    view.dimension = pos.dimension || view.dimension;
+    view.view.cx = Number(pos.x);
+    view.view.cz = Number(pos.z);
     syncViewControls(view);
     drawView(view);
   });
   const center = el('button', '', '定位');
   center.type = 'button';
   center.addEventListener('click', () => {
-    const pos = view.obs?.position;
+    const pos = viewPosition(view);
     if (!pos) return;
     view.dimension = pos.dimension || view.dimension;
     view.follow = true;
@@ -318,18 +362,18 @@ function buildPane(view) {
   zoomIn.addEventListener('click', () => zoomView(view, 1.25));
   const range = el('input');
   range.type = 'range';
-  range.min = String(MIN_SCALE);
-  range.max = String(MAX_SCALE);
-  range.step = '0.5';
-  range.value = String(DEFAULT_SCALE);
+  range.min = '0';
+  range.max = String(SCALE_SLIDER_STEPS);
+  range.step = '1';
+  range.value = String(scaleToSlider(DEFAULT_SCALE));
   range.title = '缩放（像素/格）';
   range.addEventListener('input', () => {
-    view.view.scale = clampScale(Number(range.value));
+    view.view.scale = clampScale(sliderToScale(range.value));
     view.follow = false;
     syncViewControls(view);
     drawView(view);
   });
-  const scaleLabel = el('span', 'pane-scale mono muted', `${DEFAULT_SCALE} px/格`);
+  const scaleLabel = el('span', 'pane-scale mono muted', `${formatScale(DEFAULT_SCALE)} px/格`);
   controls.append(follow, center, zoomOut, range, zoomIn, scaleLabel);
   head.append(title, pos, dim, controls);
 
@@ -349,6 +393,7 @@ function buildPane(view) {
   view.titleEl = title;
   view.dimSelect = dim;
   view.followBtn = follow;
+  view.centerBtn = center;
   view.scaleRange = range;
   view.scaleLabel = scaleLabel;
   view.cursorEl = cursor;
@@ -406,15 +451,24 @@ function zoomView(view, factor, px = null, py = null) {
 
 function syncViewControls(view) {
   if (!view.pane) return;
-  const pos = view.obs?.position || null;
+  const currentPos = view.obs?.position || null;
+  const pos = currentPos || view.lastPos || null;
   const acc = view.account || accountById(view.accountId) || {};
   view.titleEl.textContent = `${acc.name || view.accountId}${acc.role ? ` · ${acc.role}` : ''}`;
-  view.posEl.textContent = pos ? `${fmtCoord(pos)} · ${DIM_LABEL[pos.dimension] || pos.dimension || ''}` : (view.obs?.error ? '观察失败' : '无位置');
+  view.posEl.textContent = currentPos
+    ? `${fmtCoord(currentPos)} · ${DIM_LABEL[currentPos.dimension] || currentPos.dimension || ''}`
+    : pos
+      ? `上次 ${fmtCoord(pos)} · ${DIM_LABEL[pos.dimension] || pos.dimension || ''}`
+      : (view.obs?.error ? '观察失败' : '无位置');
   if (view.dimSelect && view.dimSelect.value !== view.dimension) view.dimSelect.value = view.dimension;
   view.followBtn.classList.toggle('active', view.follow);
   view.followBtn.textContent = view.follow ? '跟随中' : '跟随';
-  view.scaleRange.value = String(view.view.scale);
-  view.scaleLabel.textContent = `${view.view.scale.toFixed(1)} px/格`;
+  view.followBtn.disabled = !pos;
+  view.followBtn.title = pos ? '回到机器人并跟随' : '机器人不在线，且没有上次位置';
+  view.centerBtn.disabled = !pos;
+  view.centerBtn.title = pos ? '定位到机器人' : '机器人不在线，且没有上次位置';
+  view.scaleRange.value = String(scaleToSlider(view.view.scale));
+  view.scaleLabel.textContent = `${formatScale(view.view.scale)} px/格`;
   view.pane.classList.toggle('active', state.snapshot?.selectedAccountId === view.accountId);
 }
 
@@ -433,6 +487,12 @@ function syncMapViews(snap) {
     if (!view) view = createView(id);
     view.account = accountById(id) || { id };
     view.obs = obsMap.get(id) || null;
+    if (view.obs?.position) {
+      rememberPosition(id, view.obs.position);
+      view.lastPos = view.obs.position;
+    } else {
+      view.lastPos = view.lastPos || state.lastPositions.get(id) || null;
+    }
     if (view.obs?.position) {
       const pos = view.obs.position;
       const dim = pos.dimension || 'minecraft:overworld';
@@ -455,9 +515,14 @@ function syncMapViews(snap) {
       }
       if (view.trail.length > 400) view.trail.splice(0, view.trail.length - 400);
     } else {
-      // No bot position: center on the first waypoint in the current dimension
-      // at the same close default zoom, not "fit the whole map".
-      if (view.view.cx === 0 && view.view.cz === 0) {
+      // Offline: keep the last known bot position usable for follow/center.
+      if (view.lastPos && view.follow) {
+        view.dimension = view.lastPos.dimension || view.dimension;
+        view.view.cx = Number(view.lastPos.x);
+        view.view.cz = Number(view.lastPos.z);
+      } else if (view.view.cx === 0 && view.view.cz === 0) {
+        // No bot position at all: center on the first waypoint in the current
+        // dimension at the same close default zoom, not "fit the whole map".
         const w = (snap.memory?.waypoints || []).find((x) => (x.dimension || 'minecraft:overworld') === view.dimension);
         if (w) { view.view.cx = Number(w.x) || 0; view.view.cz = Number(w.z) || 0; }
       }
@@ -508,7 +573,10 @@ function drawView(view) {
   const snap = state.snapshot;
   if (!snap) return;
   const obs = view.obs;
-  const pos = obs?.position && (obs.position.dimension || 'minecraft:overworld') === view.dimension ? obs.position : null;
+  const currentPos = obs?.position || null;
+  const rawPos = currentPos || view.lastPos || null;
+  const pos = rawPos && (rawPos.dimension || 'minecraft:overworld') === view.dimension ? rawPos : null;
+  const isLastPos = Boolean(pos && !currentPos);
   const toX = (x) => W / 2 + (Number(x) - view.view.cx) * view.view.scale;
   const toY = (z) => H / 2 + (Number(z) - view.view.cz) * view.view.scale;
   const scale = view.view.scale;
@@ -623,17 +691,17 @@ function drawView(view) {
   if (pos) {
     const px = toX(pos.x); const py = toY(pos.z);
     ctx.beginPath(); ctx.arc(px, py, 9, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(110, 231, 183, 0.16)';
+    ctx.fillStyle = isLastPos ? 'rgba(245, 158, 11, 0.16)' : 'rgba(110, 231, 183, 0.16)';
     ctx.fill();
     ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2);
-    ctx.fillStyle = '#6ee7b7';
+    ctx.fillStyle = isLastPos ? '#f59e0b' : '#6ee7b7';
     ctx.fill();
     ctx.strokeStyle = '#052e24';
     ctx.lineWidth = 1.5;
     ctx.stroke();
     ctx.font = 'bold 12px "Segoe UI", sans-serif';
-    ctx.fillStyle = '#a7f3d0';
-    ctx.fillText('机器人', px + 11, py - 7);
+    ctx.fillStyle = isLastPos ? '#fcd34d' : '#a7f3d0';
+    ctx.fillText(isLastPos ? '上次位置' : '机器人', px + 11, py - 7);
   }
 
   ctx.textBaseline = 'alphabetic';
@@ -687,4 +755,5 @@ $('showBase').addEventListener('change', (ev) => { state.showBase = ev.target.ch
 $('showWaypoints').addEventListener('change', (ev) => { state.showWaypoints = ev.target.checked; for (const v of state.views.values()) drawView(v); });
 $('showPlayers').addEventListener('change', (ev) => { state.showPlayers = ev.target.checked; for (const v of state.views.values()) drawView(v); });
 
+loadLastPositions();
 connect();

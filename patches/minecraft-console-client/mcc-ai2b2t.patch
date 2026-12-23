@@ -1,9 +1,9 @@
 diff --git a/MinecraftClient/ChatBots/Ai2b2t.cs b/MinecraftClient/ChatBots/Ai2b2t.cs
 new file mode 100644
-index 00000000..c4142a3c
+index 00000000..4b19360b
 --- /dev/null
 +++ b/MinecraftClient/ChatBots/Ai2b2t.cs
-@@ -0,0 +1,1819 @@
+@@ -0,0 +1,1823 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -720,6 +720,10 @@ index 00000000..c4142a3c
 +
 +            Log(Translations.bot_ai2b2t_main);
 +            DebugLog("entered main via " + reason);
++            // The login/queue world advertises the old 0..256 height. The main
++            // server still sends 24 chunk sections (384-high); restore the
++            // standard 1.18+ height before main chunks are decoded.
++            World.UseModernHeight();
 +            PersistState();
 +        }
 +
@@ -2880,8 +2884,98 @@ index 00000000..9a8bd644
 +    }
 +}
 +}
+diff --git a/MinecraftClient/Mapping/Dimension.cs b/MinecraftClient/Mapping/Dimension.cs
+index f9e8380f..22b60bfa 100644
+--- a/MinecraftClient/Mapping/Dimension.cs
++++ b/MinecraftClient/Mapping/Dimension.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Generic;
+ 
+ namespace MinecraftClient.Mapping
+@@ -80,22 +80,22 @@ namespace MinecraftClient.Mapping
+         /// <summary>
+         /// The minimum Y level.
+         /// </summary>
+-        public readonly int minY = 0;
++        public int minY = 0;
+ 
+         /// <summary>
+         /// The maximum Y level.
+         /// </summary>
+-        public readonly int maxY = 256;
++        public int maxY = 256;
+ 
+         /// <summary>
+         /// The maximum height.
+         /// </summary>
+-        public readonly int height = 256;
++        public int height = 256;
+ 
+         /// <summary>
+         /// The maximum height to which chorus fruits and nether portals can bring players within this dimension.
+         /// </summary>
+-        public readonly int logicalHeight = 256;
++        public int logicalHeight = 256;
+ 
+         /// <summary>
+         /// The multiplier applied to coordinates when traveling to the dimension.
+@@ -187,6 +187,29 @@ namespace MinecraftClient.Mapping
+                 ultrawarm = Convert.ToBoolean(nbt["ultrawarm"]);
+             if (nbt.ContainsKey("has_ceiling"))
+                 hasCeiling = Convert.ToBoolean(nbt["has_ceiling"]);
++            if (World.UseModernHeightFlag)
++                ApplyModernHeight();
++        }
++
++        /// <summary>
++        /// This server's 1.21.10 dimension registry still advertises the old
++        /// 1.12-style 0..256 height while its chunks contain the modern
++        /// 24-section (-64..319) world. Re-apply the standard 1.18+ height
++        /// after entering the main server so the top sections are decoded.
++        /// </summary>
++        public void ApplyModernHeight()
++        {
++            if (Name is "minecraft:overworld" or "minecraft:the_nether" or "minecraft:the_end")
++            {
++                // This server's 1.21.10 world is offset by one block from the
++                // vanilla -64 base (roof blocks at 319 are sent as section 23
++                // local Y=14). Using -63 maps them back to the real Y.
++                minY = -63;
++                height = 384;
++                maxY = minY + height;
++                if (logicalHeight < 384)
++                    logicalHeight = 384;
++            }
+         }
+     }
+ }
+diff --git a/MinecraftClient/Mapping/Location.cs b/MinecraftClient/Mapping/Location.cs
+index abfda749..cf2e7164 100644
+--- a/MinecraftClient/Mapping/Location.cs
++++ b/MinecraftClient/Mapping/Location.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Globalization;
+ using System.Runtime.CompilerServices;
+ 
+@@ -255,7 +255,11 @@ namespace MinecraftClient.Mapping
+         {
+             get
+             {
+-                return ((int)Math.Floor(Y) % Chunk.SizeY + Chunk.SizeY) % Chunk.SizeY;
++                // Y is relative to the dimension's minY for section indexing.
++                // Using absolute Y % 16 silently misplaces every block when a
++                // server uses a non-16-aligned base (this server: -63, offset 1).
++                int rel = (int)Math.Floor(Y - World.GetDimension().minY);
++                return (rel % Chunk.SizeY + Chunk.SizeY) % Chunk.SizeY;
+             }
+         }
+ 
 diff --git a/MinecraftClient/Mapping/Movement.cs b/MinecraftClient/Mapping/Movement.cs
-index 0e972e09..fee3358f 100644
+index 0e972e09..6daf8d6d 100644
 --- a/MinecraftClient/Mapping/Movement.cs
 +++ b/MinecraftClient/Mapping/Movement.cs
 @@ -1,4 +1,4 @@
@@ -2905,7 +2999,7 @@ index 0e972e09..fee3358f 100644
              }
  
              return availableMoves;
-@@ -185,9 +191,14 @@ namespace MinecraftClient.Mapping
+@@ -185,9 +191,21 @@ namespace MinecraftClient.Mapping
              if (minOffset > maxOffset)
                  throw new ArgumentException("minOffset must be lower or equal to maxOffset", nameof(minOffset));
  
@@ -2919,11 +3013,18 @@ index 0e972e09..fee3358f 100644
 +            // the search starts inside the supporting block and thinks the player is
 +            // falling/standing on air (the spawn ruin half-slab desync).
 +            Location startLower = AdjustFeetForPartialBlock(world, start, start.ToFloor());
++            // When the server holds the player on the upper half of an edge /
++            // hole (client feet 319.5-320.0), the floored node is the hole below
++            // the platform and A* cannot step onto the adjacent platform. Use
++            // the upper integer node when the feet are closer to it.
++            if (start.Y - Math.Floor(start.Y) > 0.5
++                && startLower.Y == Math.Floor(start.Y))
++                startLower = new Location(startLower.X, Math.Floor(start.Y) + 1.0, startLower.Z);
 +            Location goalLower = AdjustFeetForPartialBlock(world, goal, goal.ToFloor());
  
              // We always use distance squared so our limits must also be squared.
              minOffset *= minOffset;
-@@ -254,6 +265,16 @@ namespace MinecraftClient.Mapping
+@@ -254,6 +272,16 @@ namespace MinecraftClient.Mapping
              return null;
          }
  
@@ -2940,7 +3041,7 @@ index 0e972e09..fee3358f 100644
          /// <summary>
          /// Helper function for CalculatePath(). Backtrack from goal to start to reconstruct a step-by-step path.
          /// </summary>
-@@ -590,7 +611,16 @@ namespace MinecraftClient.Mapping
+@@ -590,7 +618,16 @@ namespace MinecraftClient.Mapping
              {
                  // Move vertical
                  case Direction.Down:
@@ -2958,13 +3059,57 @@ index 0e972e09..fee3358f 100644
                  case Direction.Up:
                      bool nextTwoBlocks =
                          !world.GetBlock(Move(Move(location, Direction.Up), Direction.Up)).Type.IsSolid();
-@@ -713,4 +743,4 @@ namespace MinecraftClient.Mapping
+@@ -713,4 +750,4 @@ namespace MinecraftClient.Mapping
              return true;
          }
      }
 -}
 \ No newline at end of file
 +}
+diff --git a/MinecraftClient/Mapping/World.cs b/MinecraftClient/Mapping/World.cs
+index 832bf5d0..dc19dfd6 100644
+--- a/MinecraftClient/Mapping/World.cs
++++ b/MinecraftClient/Mapping/World.cs
+@@ -21,7 +21,21 @@ namespace MinecraftClient.Mapping
+         /// </summary>
+         private static Dimension curDimension = new();
+ 
+-        private static readonly Dictionary<string, Dimension> dimensionList = new();
++    private static readonly Dictionary<string, Dimension> dimensionList = new();
++
++    /// <summary>
++    /// Set when the main server is active. Some proxies send an old 0..256
++    /// dimension height with a modern 384-high chunk; force 1.18+ heights then.
++    /// </summary>
++    public static bool UseModernHeightFlag = false;
++
++    public static void UseModernHeight()
++    {
++        UseModernHeightFlag = true;
++        foreach (var d in dimensionList.Values)
++            d.ApplyModernHeight();
++        curDimension?.ApplyModernHeight();
++    }
+ 
+         /// <summary>
+         /// VarInt ID → dimension name mapping, populated from RegistryData in 1.20.6+
+@@ -400,6 +414,16 @@ namespace MinecraftClient.Mapping
+         public void StoreChunk(int chunkX, int chunkY, int chunkZ, int chunkColumnSize, Chunk? chunk, bool loadCompleted)
+         {
+             ChunkColumn chunkColumn = chunks.GetOrAdd((chunkX, chunkZ), (_) => new(chunkColumnSize));
++            if (chunkColumn.ColumnSize < chunkColumnSize)
++            {
++                // The login/queue world used the old 16-section column; the
++                // main world reloads the same coordinates with 24 sections.
++                ChunkColumn resized = new(chunkColumnSize);
++                for (int i = 0; i < chunkColumn.ColumnSize; i++)
++                    resized[i] = chunkColumn[i];
++                chunks[(chunkX, chunkZ)] = resized;
++                chunkColumn = resized;
++            }
+             chunkColumn[chunkY] = chunk;
+             if (loadCompleted)
+                 chunkColumn.FullyLoaded = true;
 diff --git a/MinecraftClient/McClient.cs b/MinecraftClient/McClient.cs
 index 971449f2..cb0a6e60 100644
 --- a/MinecraftClient/McClient.cs
@@ -3255,7 +3400,7 @@ index 84305e34..6f7eeeaa 100644
      public object ChangeHotbarSlot(int slot)
      {
 diff --git a/MinecraftClient/Protocol/Handlers/Protocol18.cs b/MinecraftClient/Protocol/Handlers/Protocol18.cs
-index e0508513..06e06e1c 100644
+index e0508513..746ead35 100644
 --- a/MinecraftClient/Protocol/Handlers/Protocol18.cs
 +++ b/MinecraftClient/Protocol/Handlers/Protocol18.cs
 @@ -100,6 +100,11 @@ namespace MinecraftClient.Protocol.Handlers
@@ -3297,7 +3442,18 @@ index e0508513..06e06e1c 100644
                      }
  
                      break;
-@@ -1663,7 +1670,10 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -1623,6 +1630,10 @@ namespace MinecraftClient.Protocol.Handlers
+                 case PacketTypesIn.ChunkData:
+                     if (handler.GetTerrainEnabled())
+                     {
++                        if (protocolVersion >= MC_1_18_1_Version
++                            && World.GetDimension().height == 256
++                            && handler.GetCurrentLocation().Y > 255)
++                            World.UseModernHeight();
+                         Interlocked.Increment(ref handler.GetWorld().chunkCnt);
+                         Interlocked.Increment(ref handler.GetWorld().chunkLoadNotCompleted);
+ 
+@@ -1663,7 +1674,10 @@ namespace MinecraftClient.Protocol.Handlers
  
                              var dataSize = dataTypes.ReadNextVarInt(packetData); // Size
  
@@ -3308,7 +3464,7 @@ index e0508513..06e06e1c 100644
                              ProcessChunkBlockEntityData(chunkX, chunkZ, packetData);
                              Interlocked.Decrement(ref handler.GetWorld().chunkLoadNotCompleted);
  
-@@ -4140,31 +4150,41 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -4140,31 +4154,41 @@ namespace MinecraftClient.Protocol.Handlers
              if (protocolVersion < MC_1_17_Version || packetData.Count == 0)
                  return;
  
@@ -3369,7 +3525,7 @@ index e0508513..06e06e1c 100644
              }
          }
  
-@@ -5312,6 +5332,9 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -5312,6 +5336,9 @@ namespace MinecraftClient.Protocol.Handlers
          {
              try
              {
@@ -3379,7 +3535,7 @@ index e0508513..06e06e1c 100644
                  List<byte> fields = new();
                  fields.AddRange(DataTypes.GetVarInt(PlayerEntityID));
                  fields.AddRange(DataTypes.GetVarInt(ActionID));
-@@ -5499,6 +5522,15 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -5499,6 +5526,15 @@ namespace MinecraftClient.Protocol.Handlers
                  {
                      PacketTypesOut packetType;
                      byte[] payload;
