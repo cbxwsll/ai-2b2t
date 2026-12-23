@@ -1,0 +1,50 @@
+{
+  "case": "xaero-landmarks",
+  "waypoints": [
+    {
+      "name": "Example Base",
+      "originalName": "base",
+      "x": 0,
+      "y": 64,
+      "z": 0,
+      "dimension": "minecraft:overworld",
+      "color": 14
+    },
+    {
+      "name": "Example Nether Portal",
+      "originalName": "portal",
+      "x": 0,
+      "y": 120,
+      "z": 0,
+      "dimension": "minecraft:the_nether",
+      "color": 13
+    }
+  ],
+  "base": {
+    "name": "Example Base (auto)",
+    "markers": [],
+    "regions": [
+      {
+        "name": "Example Base initial region",
+        "minX": -160,
+        "maxX": 160,
+        "minY": -64,
+        "maxY": 256,
+        "minZ": -160,
+        "maxZ": 160,
+        "note": "placeholder; adjust memory.base.regions to the real base"
+      }
+    ],
+    "exits": [],
+    "lights": [],
+    "containers": []
+  },
+  "stats": {
+    "named": 2,
+    "duplicatesRenamed": 0,
+    "baseMarkers": 0,
+    "exits": 0,
+    "regions": 1,
+    "deathpointsExcluded": 0
+  }
+}

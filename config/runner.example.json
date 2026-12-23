@@ -1,0 +1,39 @@
+{
+  "hubUrl": "http://127.0.0.1:8791",
+  "hubFallbackUrls": [],
+  "wsUrl": "",
+  "wsFallbackUrls": [],
+  "runnerToken": "REPLACE_WITH_RUNNER_TOKEN",
+  "name": "my-pc",
+  "mccExe": "../build/mcc-win-x64/MinecraftClient.exe",
+  "dataDir": ".",
+  "logDir": "../logs/runner",
+  "secretsFile": "../.secrets/hub.json",
+  "server": {
+    "host": "2b2t.xin",
+    "port": 25565
+  },
+  "limits": {
+    "maxLogin": 1,
+    "maxMain": 2
+  },
+  "mcpPorts": {
+    "primary": 34100,
+    "owner": 34101,
+    "alt": 34102
+  },
+  "startTimeoutMs": 180000,
+  "stateStaleMs": 30000,
+  "disconnectedGraceMs": 3000,
+  "retry": {
+    "initialMs": 5000,
+    "maxMs": 60000
+  },
+  "stateIntervalMs": 2500,
+  "accountsRefreshMs": 5000,
+  "mcp": {
+    "callTimeoutMs": 150000,
+    "connectTimeoutMs": 15000
+  },
+  "accounts": []
+}

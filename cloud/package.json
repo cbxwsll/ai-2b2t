@@ -1,0 +1,21 @@
+﻿{
+    "name":  "ai2b2t-hub",
+    "version":  "1.0.0",
+    "private":  true,
+    "type":  "module",
+    "description":  "ai-2b2t cloud hub: shared plan/memory/accounts state and runner relay",
+    "main":  "hub.mjs",
+    "scripts":  {
+                    "start":  "node hub.mjs",
+                    "check":  "node hub.mjs --check",
+                    "test":  "node --test test/unit.test.mjs",
+                    "test:integration":  "node test/integration.test.mjs",
+                    "fake-runner":  "node test/fake-runner.mjs"
+                },
+    "engines":  {
+                    "node":  "\u003e=22"
+                },
+    "dependencies":  {
+                         "ws":  "^8.18.0"
+                     }
+}

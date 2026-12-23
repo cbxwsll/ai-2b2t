@@ -1,0 +1,4 @@
+- insert:
+    - id: ai2b2t
+      name: '@local/ai2b2t'
+      config: {}

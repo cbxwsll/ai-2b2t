@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <!-- Cloud hub hovering over a Minecraft grass block: headless 2b2t.xin bot control. -->
+  <g transform="translate(1.5 2.8)">
+  <g fill="#7aa9dc">
+    <circle cx="17.6" cy="5.6" r="2.2"/>
+    <circle cx="20.5" cy="4.8" r="2.6"/>
+    <circle cx="22.8" cy="6.1" r="1.8"/>
+    <rect x="15.4" y="5.6" width="8" height="2.5" rx="1.25"/>
+  </g>
+  <path d="M16 8.9 25 13.4l-9 4.5L7 13.4l9-4.5Z" fill="#5b9d4b"/>
+  <path d="M7 13.4l9 4.5V27l-9-4.5V13.4Z" fill="#8a6444"/>
+  <path d="M25 13.4l-9 4.5V27l9-4.5V13.4Z" fill="#6f4f35"/>
+  <path d="M7 13.4l9 4.5v2.2l-9-4.5v-2.2Z" fill="#4a8540"/>
+  <path d="M25 13.4l-9 4.5v2.2l9-4.5v-2.2Z" fill="#3d7036"/>
+  <path d="M13.2 13.2 16 11.8l2.8 1.4-2.8 1.4-2.8-1.4Z" fill="#69ab57"/>
+  </g>
+</svg>

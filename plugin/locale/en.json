@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "2b2t.xin bot control",
+    "description": "Operate a headless Minecraft bot on 2b2t.xin through the ai-2b2t cloud hub and a runner on this PC. The assistant can start or stop accounts, observe the bot, run single actions, batches, and macros, manage the shared cloud plan and memory, and poll long jobs. Use it by asking in chat, for example \"start the bot\", \"where is BotPrimary\", or \"mine 64 oak logs\"; the bot only starts when you explicitly ask, the default account is primary (主号 BotPrimary), and owner (大号 BotOwner) is used only on request. Requires the ai-2b2t runner to be running on this PC; when it is offline, status stays readable but control calls explain what to start. The default hub is http://127.0.0.1:8791; no token is embedded in the open-source build, so set hubUrl and agentToken in this plugin's configuration. Account passwords stay encrypted on the hub and are never returned; only send a password when you actually need to add or change an account, because tool arguments are recorded in the local session log. The plugin contacts nothing and does not start the bot until a tool is called; disabling it removes the tools and guidance."
+  }
+}

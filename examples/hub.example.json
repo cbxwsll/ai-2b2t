@@ -1,0 +1,36 @@
+{
+  "server": {
+    "port": 22,
+    "host": "YOUR_SERVER_IP",
+    "user": "root",
+    "password": "YOUR_ROOT_PASSWORD"
+  },
+  "hub": {
+    "port": 8791,
+    "publicUrl": "https://your-hub.example.com/ai2b2t",
+    "agentToken": "REPLACE_WITH_A_LONG_RANDOM_AGENT_TOKEN",
+    "stateKey": "REPLACE_WITH_A_LONG_RANDOM_STATE_KEY",
+    "runnerToken": "REPLACE_WITH_A_LONG_RANDOM_RUNNER_TOKEN"
+  },
+  "accounts": [
+    {
+      "id": "owner",
+      "name": "BotOwner",
+      "password": "CHANGE_ME_PASSWORD",
+      "autoRegister": true,
+      "role": "owner",
+      "enabled": true
+    },
+    {
+      "id": "primary",
+      "name": "BotPrimary",
+      "password": "CHANGE_ME_PASSWORD",
+      "autoRegister": true,
+      "role": "primary",
+      "enabled": true
+    }
+  ],
+  "runner": {
+    "name": "my-pc"
+  }
+}

@@ -1,2 +1,178 @@
 # ai-2b2t
-AI-driven headless 2b2t.xin bot for DeepSeek Harness: MCC patch, PC runner, cloud hub, and DSH plugin.
+
+给 DeepSeek Harness（DSH）用的 **2b2t.xin 无头 Minecraft 机器人**：AI 通过 DSH 插件调用 MCC（Minecraft Console Client），PC runner 负责实际进程/账号/寻路，云端 hub 负责跨设备共享状态和转发。
+
+不启动图形客户端，不做屏幕自动化；AI 通过 `ai2b2t_*` 工具直接操作。
+
+> 只在你明确要求时启动机器人。仓库不包含任何真实服务器密码、账号、token、基地坐标或地标数据；部署前请填入你自己的配置。
+
+## 组件
+
+```
+DSH 插件 (plugin/) ── HTTP ── 云端 hub (cloud/) ── WebSocket ── PC runner (runner/)
+                                                             └── MCC 无头客户端 (Minecraft-Console-Client + patch)
+                                                                   └── 2b2t.xin
+```
+
+| 目录 | 作用 |
+| --- | --- |
+| `plugin/` | DSH host 插件，注册 13 个 `ai2b2t_*` 工具和一段系统提示 |
+| `runner/` | PC 常驻进程：启动/调度 MCC、MCP 调用、账号队列调度、安全策略、宏、存储整理 |
+| `cloud/` | Node 22 云端 hub：plan/memory/accounts/jobs、状态持久化、runner 中继（REST + WebSocket） |
+| `patches/minecraft-console-client/` | 对上游 MCC 的补丁 + 新增 bot（`Ai2b2t.cs`）；MCC 本体不在此仓库 |
+| `scripts/` | runner 启停、Xaero 地标导入 |
+| `contract/protocol.md` | 插件 ↔ hub ↔ runner 的线协议与数据模型 |
+| `config/`、`examples/` | 配置样例（不含真实密钥） |
+
+## 功能
+
+- **进服**：离线账号 `/l`、`/reg`、指南针加入、排队、答题（题库内置）、自动重进。
+- **账号调度**：每个 IP 限制 1 个登录/排队 + 2 个主服；多账号队列调度。
+- **MCP 工具桥**：读聊天/实体/背包/容器、移动、挖放、攻击、打开箱子、看方块等。
+- **安全策略**（runner 强制）：
+  - 基地范围内默认不挖不建；必须显式 `allowBase:true`；地表/基地外放置需 `allowOutsideBase:true`。
+  - 采矿默认要求离基地 ≥ 10,000 格。
+  - 公屏默认禁言；`/tell` 中的基地/珍珠坐标、密码、token 等敏感信息拒绝发送。
+  - 敌对生物自动打；中立不打；玩家打 3 次以上才进入 10 分钟仇恨（主动 PvP 需显式允许）。
+- **副手自动图腾**：后台检测，用 `mcc_swap_offhand`（等价 F）把图腾换到副手，不占主手。
+- **NoHunger**：MCC 层默认开启（`MCC_NO_HUNGER=1`，做法参考 Meteor AntiHunger）。
+- **长途移动**：`ai2b2t_travel` 阻塞等待；`goto/travel` 自动拆成约 24 格短腿；未加载区块拒绝寻路。
+- **珍珠点**：`/tell <bot> <点名字>` 精确触发；100 格内走过去右键拉杆；校验目标必须是拉杆/活板门/按钮/门。
+- **基地/地标**：
+  - `memory.waypoints` 可写地标库；`ai2b2t_waypoints` 支持 list/get/add/update/delete。
+  - Xaero 地标导入脚本（默认排除死亡点）；导入时可生成 `base.markers/exits/regions`。
+  - `AI` 也可以用 `mcc_block_scan`/`mcc_blocks_find`/`mcc_entities_list` 读已加载世界。
+- **存储整理**：`storage_scan` / `storage_put` / `storage_take` / `storage_rebalance`，按 `memory.storage` 的“区域→类别→箱子”规则移动物品。
+- **输出精简**：`status` 合并账号、只显示活动 job；`observe` 默认不返回背包/玩家/事件，私信默认最近 3 条；需要时显式传 `includeInventory`/`includePlayers`/`includeEvents`。
+
+## 快速开始
+
+### 0. 前置
+
+- Windows PC（runner），Node.js ≥ 22
+- .NET 10 SDK（编译 MCC）
+- Git
+- DeepSeek Harness（DSH）
+- 一个 2b2t.xin 账号（离线服，需 `/reg` 或 `/l`）
+- 一台可运行云端 hub 的 Linux 服务器（也可以本机先跑）
+
+### 1. 编译带补丁的 MCC
+
+本仓库不复制上游 MCC 源码；请克隆上游并应用补丁：
+
+```bash
+git clone https://github.com/MCCTeam/Minecraft-Console-Client.git
+cd Minecraft-Console-Client
+git checkout f2d75155e3df703b61ca5bf6c72b9ebd79c5ae74
+git apply --binary /path/to/ai-2b2t/patches/minecraft-console-client/mcc-ai2b2t.patch
+```
+
+补丁会新增 `MinecraftClient/ChatBots/Ai2b2t.cs`、`G_ues的机器人.cs`，并修改协议/物理/寻路/MCP/翻译等文件。然后发布：
+
+```bash
+export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+dotnet publish MinecraftClient/MinecraftClient.csproj -c Release -r win-x64 \
+  --self-contained true --no-restore \
+  -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=true \
+  -o out-win-x64
+```
+
+把产物放到 runner 配置里的 `mccExe`（默认 `build/mcc-win-x64/MinecraftClient.exe`）。
+
+> 补丁基于上游 commit `f2d75155e3df703b61ca5bf6c72b9ebd79c5ae74`；上游许可证是 **CDDL 1.0**，补丁部分也按 CDDL 1.0 提供，见 `patches/minecraft-console-client/LICENSE.md`。
+
+### 2. 启动云端 hub
+
+```bash
+cd cloud
+npm install
+# 必填：AI2B2T_AGENT_TOKEN / AI2B2T_RUNNER_TOKEN / AI2B2T_STATE_KEY
+cp ../examples/hub.example.json ./seed.json   # 改成自己的 token/账号
+export AI2B2T_SEED_FILE=./seed.json
+node hub.mjs --check
+node hub.mjs
+```
+
+生产部署建议放在 HTTPS/WSS 反向代理后，例如把 `/ai2b2t/*` 转到 `127.0.0.1:8791`；部署、环境变量和校验见 [`cloud/README.md`](cloud/README.md)。
+
+### 3. 配置并启动 runner
+
+```bash
+cp config/runner.example.json config/runner.json
+mkdir -p .secrets
+cp examples/hub.example.json .secrets/hub.json
+```
+
+填写：
+
+- `config/runner.json`：`hubUrl`（或 `wsUrl`）、`runnerToken`、`name`、`mccExe`、`secretsFile`。
+- `.secrets/hub.json`：hub 的 `agentToken`/`runnerToken`/`stateKey`、账号（`name`/`password`/`role`）。
+
+然后：
+
+```powershell
+# 在 ai-2b2t 根目录
+pwsh -File scripts\start-runner.ps1
+# 或
+cd runner; npm start
+```
+
+`.secrets/`、`config/runner.json`、`config/waypoints.json`、`logs/` 都已 gitignore；不要提交。
+
+### 4. 安装 DSH 插件
+
+把 `plugin/` 安装为本地 DSH 插件（或打包为 bundle），启用后在 **插件 → ai2b2t** 配置：
+
+- `hubUrl`：你的 hub 地址（默认 `http://127.0.0.1:8791`）
+- `agentToken`：hub 的 `agentToken`（开源版不内置任何 token）
+- `deviceName`：可选，写入 plan/memory 的 `updatedBy`
+
+插件安装后会出现 13 个工具：`ai2b2t_status/start/stop/observe/action/batch/macro/travel/plan/memory/waypoints/accounts/job`。详见 [`plugin/README.md`](plugin/README.md)。
+
+### 5. 账号与地标
+
+- 账号建议通过 DSH 工具 `ai2b2t_accounts` 管理（密码只写不读），或编辑本地 `.secrets/hub.json`。
+- 可选：把你的 Xaero 小地图命名地标导入云端：
+
+```bash
+XAERO_DIR="/path/to/.minecraft/versions/2B2T/xaero/minimap/Multiplayer_2b2t.xin" \
+node scripts/import-waypoints.mjs --dry-run
+XAERO_DIR="..." node scripts/import-waypoints.mjs
+```
+
+只导入命名地标，默认不导入死亡点；重复名字会自动加“维度 + 坐标”后缀。
+
+## 安全与隐私
+
+- 真实密码、token、账号名、基地/地标坐标、私聊日志、Xaero 地标文件都 **不要** 提交到公开仓库。仓库的 `.gitignore` 已忽略 `.secrets/`、`config/runner.json`、`config/waypoints.json`、`logs/`、`build/` 等。
+- 插件/runner 默认禁止公屏、禁止发送敏感坐标、基地内默认禁止挖放。
+- 只有用户明确要求时才启动/操作机器人；runner 不会在启动时自动拉起账号。
+- 生产环境请使用自己生成的强 token，不要把本仓库的示例配置直接用于公网。
+
+## 当前状态与限制
+
+这是可用的最小版本，不是全功能版：
+
+- **MCC 协议固定 1.20.4**。实测：1.20.1 在出生点会读到鬼影方块；1.20.6 区块读空；1.21.11/26.1 区块 NBT 解析崩溃；1.20.4 当前最稳。
+- 出生点废墟仍有 1 格坑/蛛网/屋顶边缘，A* 可能卡住；已加半格起点、跳跃目标面、未加载区块拒绝、24 格短腿与 45-60s 到点等待，但自动路线（进地狱、下道、基地）**还没有端到端跑通**。
+- 鞘翅飞行未实现。
+- 存储整理宏已实现，尚未在真实仓库完成装/取/整理的完整实测。
+- 敌对生物/玩家仇恨、无饥饿、自动图腾已有代码/部分实测，真实战斗仍需验证。
+- 排队答题、机器验证处理有代码，但未在真实排队场景完整验证。
+- 自动扩建/光照等级/通道自动识别未做；当前由 AI 通过扫描 + `memory.base` 维护。
+
+## 许可证
+
+- 本仓库自有代码（`runner/`、`plugin/`、`cloud/`、`scripts/`、文档）：**MIT**，见 [`LICENSE`](LICENSE)。
+- `patches/minecraft-console-client/` 下的 MCC 补丁及新增文件：**CDDL 1.0**，见 [`patches/minecraft-console-client/LICENSE.md`](patches/minecraft-console-client/LICENSE.md)。
+- 上游 [Minecraft-Console-Client](https://github.com/MCCTeam/Minecraft-Console-Client) 为 CDDL 1.0；第三方依赖见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+
+## 致谢
+
+- [Minecraft-Console-Client](https://github.com/MCCTeam/Minecraft-Console-Client) 提供无头客户端、协议与 MCP 基础。
+- DeepSeek Harness 提供插件/工具运行环境。
+- 感谢 2b2t.xin 社区的各种工具与公开资料。
+
+## 免责声明
+
+本项目仅供学习、研究和自建环境使用。自动化客户端、自动答题、NoHunger 等功能可能违反目标服务器的规则，使用前请自行确认；账号封禁、数据丢失、服务器处罚等风险由使用者自行承担。请勿将本项目用于未经授权的服务器，也不要提交任何真实的密码、token、账号或基地坐标。

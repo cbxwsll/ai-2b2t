@@ -1,0 +1,3459 @@
+diff --git a/MinecraftClient/ChatBots/Ai2b2t.cs b/MinecraftClient/ChatBots/Ai2b2t.cs
+new file mode 100644
+index 00000000..c4142a3c
+--- /dev/null
++++ b/MinecraftClient/ChatBots/Ai2b2t.cs
+@@ -0,0 +1,1819 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Text;
++using System.Text.Encodings.Web;
++using System.Text.Json;
++using System.Text.Json.Serialization;
++using System.Text.RegularExpressions;
++using MinecraftClient.Inventory;
++using MinecraftClient.Mapping;
++using MinecraftClient.Scripting;
++using Tomlet.Attributes;
++
++namespace MinecraftClient.ChatBots
++{
++    /// <summary>
++    /// 2b2t.xin login / register / quiz / queue / join assistant.
++    ///
++    /// The flow follows the server's actual protocol (see XinMetaPlugin):
++    /// - login / register prompts and "login successful" arrive as title text;
++    /// - the queue position arrives as action bar text (or overlay system chat)
++    ///   in the form "Position in queue: N";
++    /// - quiz questions arrive as system chat "question丨A.opt B.opt ...";
++    /// - the login/queue server is adventure mode (2), the main server is
++    ///   survival mode (0); game mode is the authoritative server signal;
++    /// - after login, the join button is a hotbar item (default slot 2) and/or
++    ///   a clickable item in a "Game"/"加入游戏" container GUI.
++    ///
++    /// The bot writes a small JSON state file atomically for the PC runner.
++    /// The account password is only ever sent to the server through /l or /reg
++    /// and is never written to the state file or logs.
++    /// </summary>
++    public class Ai2b2t : ChatBot
++    {
++        public static Configs Config = new();
++
++        [TomlDoNotInlineObject]
++        public class Configs
++        {
++            [NonSerialized]
++            private const string BotName = "Ai2b2t";
++
++            public bool Enabled = false;
++            public string StateFile = string.Empty;
++            public string Account = string.Empty;
++            public string Password = string.Empty;
++            public bool AutoLogin = true;
++            public bool AutoRegister = true;
++            public bool AutoQuiz = true;
++            public bool AutoEnter = true;
++            public bool AutoCheckin = false;
++            public bool Debug = false;
++            public int QuizDelayTicks = 5;
++            public int EnterDelayTicks = 40;
++            public int EnterRetryTicks = 40;
++            public int EnterMaxAttempts = 15;
++            public int AuthRetryTicks = 80;
++            public int AuthMaxAttempts = 6;
++            public bool ClickJoinContainer = true;
++
++            public void OnSettingUpdate()
++            {
++                StateFile ??= string.Empty;
++                Account ??= string.Empty;
++                Password ??= string.Empty;
++
++                if (QuizDelayTicks < 0) QuizDelayTicks = 0;
++                if (QuizDelayTicks > 100) QuizDelayTicks = 100;
++                if (EnterDelayTicks < 0) EnterDelayTicks = 0;
++                if (EnterRetryTicks < 10) EnterRetryTicks = 10;
++                if (EnterMaxAttempts < 1) EnterMaxAttempts = 1;
++                if (AuthRetryTicks < 20) AuthRetryTicks = 20;
++                if (AuthMaxAttempts < 1) AuthMaxAttempts = 1;
++            }
++        }
++
++        private const int StateWriteIntervalTicks = 20;
++        private const int SpawnLeaveTicksForMain = 60;
++        private const int QuizDedupeTicks = 40;
++        private const int RegisterRetryTicks = 200;
++        private const int GlobalAuthGapTicks = 40;
++        private const int ContainerCheckRetryTicks = 10;
++        private const int ContainerClickGapTicks = 20;
++        private const int ContainerMaxClicks = 3;
++        private const int CheckinDelayTicks = 20;
++
++        private enum TextSource { Title, Chat, Overlay }
++
++        // ------------------------------------------------------------------
++        // Quiz bank: WaveXin regex bank (docs/extracted/questions.json) plus
++        // the extra keyword questions from the G_ues promotion bot.
++        // Regex questions are matched by exact question text and then by the
++        // regex against the options part; keyword questions fall back to
++        // matching the answer value inside the parsed option list.
++        // ------------------------------------------------------------------
++        private sealed record QuizEntry(string? Question, string? Pattern, string? Keyword, string AnswerValue);
++
++        private static readonly QuizEntry[] QuizBank =
++        {
++            new("大箱子能储存多少格物品?", @"([a-zA-Z]+)\.54", null, "54"),
++            new("无限水至少需要几格空间?", @"([a-zA-Z]+)\.3", null, "3"),
++            new("凋灵死后会掉落什么?", @"([a-zA-Z]+)\.下界之星", null, "下界之星"),
++            new("定位末地要塞至少需要几颗末影之眼?", @"([a-zA-Z]+)\.0", null, "0"),
++            new("小箱子能储存多少格物品?", @"([a-zA-Z]+)\.27", null, "27"),
++            new("本服务器开服年份？", @"([a-zA-Z]+)\.2020(年?)", null, "2020"),
++            new("红石火把信号有几格?", @"([a-zA-Z]+)\.15", null, "15"),
++            new("挖掘速度最快的镐子是什么?", @"([a-zA-Z]+)\.金镐", null, "金镐"),
++            new("南瓜的生长是否需要水?", @"([a-zA-Z]+)\.不需要", null, "不需要"),
++            new("羊驼会主动攻击人吗?", @"([a-zA-Z]+)\.不会", null, "不会"),
++            // G_ues keyword bank extras (question text may vary slightly).
++            new(null, null, "猪被闪电", "僵尸猪人"),
++            new(null, null, "爬行者被闪电", "高压爬行者"),
++            new(null, null, "苦力怕的官方", "爬行者"),
++        };
++
++        private static readonly Regex OptionMarkerRegex = new(@"(?<letter>[A-Da-d])\s*[\.．、:：]\s*", RegexOptions.Compiled);
++        private static readonly Regex QueuePositionRegex = new(
++            @"(?:position\s+in\s+queue|queue\s+position|排队位置|队列位置|正在排队|排在第)\s*[:：]?\s*(\d+)",
++            RegexOptions.Compiled | RegexOptions.IgnoreCase);
++        private static readonly Regex QueueWordRegex = new(
++            @"position\s+in\s+queue|queue\s+position|排队位置|队列位置|正在排队",
++            RegexOptions.Compiled | RegexOptions.IgnoreCase);
++        private static readonly Regex LoginCommandRegex = new(@"(?<![A-Za-z0-9_])/l(?:\s|<|$)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
++        private static readonly Regex RegisterCommandRegex = new(@"(?<![A-Za-z0-9_])/reg(?:\s|<|$)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
++        private static readonly Regex WhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
++
++        private static readonly JsonSerializerOptions JsonOptions = new()
++        {
++            WriteIndented = true,
++            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
++            DefaultIgnoreCondition = JsonIgnoreCondition.Never,
++        };
++
++        private static readonly UTF8Encoding Utf8NoBom = new(false);
++
++        // ------------------------------------------------------------------
++        // State written to the JSON file (field names are the runner contract)
++        // ------------------------------------------------------------------
++        private sealed class PositionSnapshot
++        {
++            [JsonPropertyName("x")] public double X { get; set; }
++            [JsonPropertyName("y")] public double Y { get; set; }
++            [JsonPropertyName("z")] public double Z { get; set; }
++            [JsonPropertyName("dimension")] public string Dimension { get; set; } = "minecraft:overworld";
++        }
++
++        private sealed class StateSnapshot
++        {
++            [JsonPropertyName("account")] public string Account { get; set; } = string.Empty;
++            [JsonPropertyName("phase")] public string Phase { get; set; } = "connecting";
++            [JsonPropertyName("connected")] public bool Connected { get; set; }
++            [JsonPropertyName("loggedIn")] public bool LoggedIn { get; set; }
++            [JsonPropertyName("server")] public string Server { get; set; } = "unknown";
++            [JsonPropertyName("queuePosition")] public int? QueuePosition { get; set; }
++            [JsonPropertyName("position")] public PositionSnapshot Position { get; set; } = new();
++            [JsonPropertyName("onlinePlayers")] public int OnlinePlayers { get; set; }
++            [JsonPropertyName("prompt")] public string Prompt { get; set; } = "none";
++            [JsonPropertyName("quizQuestion")] public string? QuizQuestion { get; set; }
++            [JsonPropertyName("lastAnswer")] public string? LastAnswer { get; set; }
++            [JsonPropertyName("lastError")] public string? LastError { get; set; }
++            [JsonPropertyName("threats")] public Dictionary<string, ThreatSnapshot> Threats { get; set; } = new();
++            [JsonPropertyName("recentDamage")] public List<DamageSnapshot> RecentDamage { get; set; } = new();
++            [JsonPropertyName("updatedAt")] public string UpdatedAt { get; set; } = string.Empty;
++        }
++
++        private sealed class ThreatSnapshot
++        {
++            [JsonPropertyName("hits")] public int Hits { get; set; }
++            [JsonPropertyName("firstHitAt")] public long FirstHitAt { get; set; }
++            [JsonPropertyName("lastHitAt")] public long LastHitAt { get; set; }
++            [JsonPropertyName("retaliateUntil")] public long RetaliateUntil { get; set; }
++        }
++
++        private sealed class DamageSnapshot
++        {
++            [JsonPropertyName("at")] public long At { get; set; }
++            [JsonPropertyName("attacker")] public string Attacker { get; set; } = string.Empty;
++            [JsonPropertyName("type")] public string Type { get; set; } = string.Empty;
++            [JsonPropertyName("sourceTypeId")] public int SourceTypeId { get; set; }
++            [JsonPropertyName("sourceCauseId")] public int SourceCauseId { get; set; }
++            [JsonPropertyName("sourceDirectId")] public int SourceDirectId { get; set; }
++        }
++
++        // ------------------------------------------------------------------
++        // Runtime state
++        // ------------------------------------------------------------------
++        private readonly object stateLock = new();
++        private long tick;
++        private long nextStateWriteTick;
++        private bool stateWriteErrorLogged;
++
++        private string statePath = "ai2b2t-state.json";
++        private string accountName = string.Empty;
++        private string phase = "connecting";
++        private bool connected;
++        private bool loggedIn;
++        private string server = "unknown";
++        private int? queuePosition;
++        private string prompt = "none";
++        private string? quizQuestion;
++        private string? lastAnswer;
++        private string? lastError;
++        private double posX;
++        private double posY = 64;
++        private double posZ;
++        private string dimension = "minecraft:overworld";
++
++        private bool observedAdventureGm;
++        private bool blocked;
++        private bool queueSeen;
++        private long farFromSpawnTicks;
++
++        // Auth
++        private long nextAuthSendTick;
++        private long nextLoginSendTick;
++        private long nextRegisterSendTick;
++        private int authSendCount;
++        private bool loginSentForPrompt;
++        private bool registerSentForPrompt;
++        private long joinTick;
++        private bool loginFallbackTried;
++        private long fallbackEnterAtTick;
++        private readonly Dictionary<string, ThreatSnapshot> threats = new(StringComparer.OrdinalIgnoreCase);
++        private readonly List<DamageSnapshot> recentDamage = new();
++
++        // Quiz
++        private string? pendingQuestion;
++        private string? pendingAnswer;
++        private long pendingAnswerTick;
++        private string? lastQuizLine;
++        private long lastQuizLineTick = long.MinValue / 4;
++
++        // Enter / join
++        private bool enterActive;
++        private long enterNextTick;
++        private int enterAttempts;
++        private long lastEnterUseTick = long.MinValue / 4;
++        private int joinHotbarSlot = 2;
++
++        // Container GUI
++        private int pendingContainerId = -1;
++        private long nextContainerCheckTick;
++        private long lastContainerClickTick = long.MinValue / 4;
++        private int containerClicks;
++
++        // Check-in
++        private bool checkinSent;
++        private long checkinTick;
++
++        // ------------------------------------------------------------------
++        // Lifecycle
++        // ------------------------------------------------------------------
++        public override void Initialize()
++        {
++            try
++            {
++                Config.OnSettingUpdate();
++
++                accountName = !string.IsNullOrWhiteSpace(Config.Account)
++                    ? Config.Account.Trim()
++                    : (Settings.InternalConfig.Account.Login ?? string.Empty);
++
++                if (!string.IsNullOrWhiteSpace(Config.StateFile))
++                {
++                    try { statePath = Path.GetFullPath(Config.StateFile.Trim()); }
++                    catch { statePath = Config.StateFile.Trim(); }
++                }
++                else
++                {
++                    string fileAccount = string.IsNullOrWhiteSpace(accountName) ? "account" : accountName;
++                    fileAccount = new string(fileAccount.Where(c => !Path.GetInvalidFileNameChars().Contains(c)).ToArray());
++                    statePath = Path.Combine(Directory.GetCurrentDirectory(), "ai2b2t-state-" + fileAccount + ".json");
++                }
++
++                phase = "connecting";
++                connected = false;
++                loggedIn = false;
++                server = "unknown";
++                prompt = "none";
++                lastError = null;
++
++                Log(string.Format(Translations.bot_ai2b2t_loaded, accountName, statePath));
++                PersistState();
++            }
++            catch (Exception ex)
++            {
++                DebugLog("Initialize: " + ex.Message);
++            }
++        }
++
++        public override void AfterGameJoined()
++        {
++            try
++            {
++                connected = true;
++                loggedIn = false;
++                phase = "connecting";
++                server = "unknown";
++                prompt = "none";
++                queuePosition = null;
++                quizQuestion = null;
++                lastAnswer = null;
++                lastError = null;
++                queueSeen = false;
++                observedAdventureGm = false;
++                blocked = false;
++                farFromSpawnTicks = 0;
++
++                authSendCount = 0;
++                loginSentForPrompt = false;
++                registerSentForPrompt = false;
++                joinTick = tick;
++                loginFallbackTried = false;
++                fallbackEnterAtTick = 0;
++                nextAuthSendTick = tick;
++                nextLoginSendTick = tick;
++                nextRegisterSendTick = tick;
++
++                pendingQuestion = null;
++                pendingAnswer = null;
++                lastQuizLine = null;
++                lastQuizLineTick = long.MinValue / 4;
++
++                enterActive = false;
++                enterAttempts = 0;
++                enterNextTick = tick;
++                lastEnterUseTick = long.MinValue / 4;
++                joinHotbarSlot = 2;
++                pendingContainerId = -1;
++                containerClicks = 0;
++                lastContainerClickTick = long.MinValue / 4;
++                checkinSent = false;
++                checkinTick = 0;
++
++                try
++                {
++                    string? username = GetUsername();
++                    if (!string.IsNullOrWhiteSpace(username))
++                        accountName = username;
++                }
++                catch { }
++
++                PersistState();
++            }
++            catch (Exception ex)
++            {
++                DebugLog("AfterGameJoined: " + ex.Message);
++            }
++        }
++
++        public override void OnUnload()
++        {
++            try
++            {
++                if (connected)
++                {
++                    connected = false;
++                    phase = "disconnected";
++                    prompt = "none";
++                }
++                PersistState();
++            }
++            catch { }
++        }
++
++        public override bool OnDisconnect(DisconnectReason reason, string message)
++        {
++            try
++            {
++                connected = false;
++                loggedIn = false;
++                phase = "disconnected";
++                prompt = "none";
++                enterActive = false;
++                pendingAnswer = null;
++                pendingQuestion = null;
++                pendingContainerId = -1;
++
++                string cleanMessage = Clean(message);
++                if (cleanMessage.Length > 0)
++                    lastError = cleanMessage;
++
++                Log(string.Format(Translations.bot_ai2b2t_disconnected, reason, lastError ?? string.Empty));
++                PersistState();
++            }
++            catch (Exception ex)
++            {
++                DebugLog("OnDisconnect: " + ex.Message);
++            }
++
++            return false;
++        }
++
++        // ------------------------------------------------------------------
++        // Server text / title events
++        // ------------------------------------------------------------------
++        public override void OnTitle(int action, string titletext, string subtitletext, string actionbartext,
++            int fadein, int stay, int fadeout, string json)
++        {
++            try
++            {
++                DebugLog("OnTitle action=" + action + " title=" + Clean(titletext) + " sub=" + Clean(subtitletext) + " bar=" + Clean(actionbartext));
++                switch (action)
++                {
++                    case 0:
++                        HandleGameText(titletext, TextSource.Title);
++                        break;
++                    case 1:
++                        HandleGameText(subtitletext, TextSource.Title);
++                        break;
++                    case 2:
++                        HandleOverlayText(actionbartext);
++                        break;
++                }
++            }
++            catch (Exception ex)
++            {
++                DebugLog("OnTitle: " + ex.Message);
++            }
++        }
++
++        public override void GetText(string text)
++        {
++            try
++            {
++                string clean = Clean(text);
++                if (clean.Length == 0)
++                    return;
++
++                bool playerChat = IsPlayerChat(text);
++
++                // Quiz lines are system chat; match the bank exactly so random
++                // player chat cannot easily trigger an answer. Only answer while
++                // on the login/queue server.
++                HandleQuizLine(clean);
++
++                if (!playerChat)
++                {
++                    if (TryUpdateQueue(clean))
++                    {
++                        // queue text never needs login handling, but continue in
++                        // case a combined server message also contains a prompt.
++                    }
++                    HandleGameText(clean, TextSource.Chat);
++                }
++            }
++            catch (Exception ex)
++            {
++                DebugLog("GetText: " + ex.Message);
++            }
++        }
++
++        public override void OnGamemodeUpdate(string playername, Guid uuid, int gamemode)
++        {
++            try
++            {
++                // Ignore other players; initial login game mode is not dispatched.
++                if (uuid != Guid.Empty)
++                {
++                    string ownName = accountName;
++                    try
++                    {
++                        string? username = GetUsername();
++                        if (!string.IsNullOrWhiteSpace(username))
++                            ownName = username;
++                    }
++                    catch { }
++
++                    if (!string.Equals(playername, ownName, StringComparison.OrdinalIgnoreCase))
++                        return;
++                }
++
++                if (gamemode == 2)
++                {
++                    observedAdventureGm = true;
++                    if (server != "main" && phase != "main")
++                        server = "login";
++                }
++                else if (gamemode == 0 && server != "main" && phase != "main" && !blocked
++                         && observedAdventureGm && (loggedIn || queueSeen))
++                {
++                    EnterMain("gamemode-event");
++                }
++            }
++            catch (Exception ex)
++            {
++                DebugLog("OnGamemodeUpdate: " + ex.Message);
++            }
++        }
++
++        public override void OnInventoryOpen(int inventoryId)
++        {
++            try
++            {
++                DebugLog("OnInventoryOpen id=" + inventoryId + " canUseGui=" + CanUseJoinGui());
++                if (inventoryId != 0 && CanUseJoinGui())
++                    ScheduleContainerCheck(inventoryId);
++            }
++            catch (Exception ex)
++            {
++                DebugLog("OnInventoryOpen: " + ex.Message);
++            }
++        }
++
++        public override void OnPlayerDamage(int sourceTypeId, int sourceCauseId, int sourceDirectId, Location? sourcePosition)
++        {
++            try
++            {
++                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
++                int id = sourceDirectId > 0 ? sourceDirectId : sourceCauseId;
++                Entity? attacker = null;
++                try
++                {
++                    Dictionary<int, Entity>? entities = GetEntities();
++                    if (id > 0 && entities is not null)
++                        entities.TryGetValue(id, out attacker);
++                    if (attacker is null && sourceCauseId > 0 && sourceCauseId != id && entities is not null)
++                        entities.TryGetValue(sourceCauseId, out attacker);
++                }
++                catch { }
++
++                string name = attacker?.Name ?? attacker?.CustomName ?? string.Empty;
++                string type = attacker?.Type.ToString() ?? string.Empty;
++                recentDamage.Add(new DamageSnapshot
++                {
++                    At = now,
++                    Attacker = name,
++                    Type = type,
++                    SourceTypeId = sourceTypeId,
++                    SourceCauseId = sourceCauseId,
++                    SourceDirectId = sourceDirectId,
++                });
++                if (recentDamage.Count > 12)
++                    recentDamage.RemoveAt(0);
++
++                bool isPlayer = type.IndexOf("player", StringComparison.OrdinalIgnoreCase) >= 0;
++                if (isPlayer && !string.IsNullOrWhiteSpace(name)
++                    && !string.Equals(name, accountName, StringComparison.OrdinalIgnoreCase))
++                {
++                    if (!threats.TryGetValue(name, out ThreatSnapshot? t))
++                    {
++                        t = new ThreatSnapshot { FirstHitAt = now };
++                        threats[name] = t;
++                    }
++                    // Hits older than 10 minutes (and no active retaliation) reset.
++                    if (t.FirstHitAt > 0 && now - t.FirstHitAt > 600000 && t.RetaliateUntil < now)
++                    {
++                        t.Hits = 0;
++                        t.FirstHitAt = now;
++                    }
++                    t.Hits += 1;
++                    t.LastHitAt = now;
++                    if (t.Hits >= 3)
++                        t.RetaliateUntil = now + 600000;
++                    foreach (string stale in threats.Where(kv => kv.Value.RetaliateUntil < now && kv.Value.LastHitAt < now - 600000).Select(kv => kv.Key).ToList())
++                        threats.Remove(stale);
++                }
++                DebugLog("OnPlayerDamage attacker=" + name + " type=" + type + " direct=" + sourceDirectId + " cause=" + sourceCauseId);
++                PersistState();
++            }
++            catch (Exception ex)
++            {
++                DebugLog("OnPlayerDamage: " + ex.Message);
++            }
++        }
++
++        public override void OnInventoryUpdate(int inventoryId)
++        {
++            try
++            {
++                if (inventoryId != 0 && CanUseJoinGui())
++                    ScheduleContainerCheck(inventoryId);
++            }
++            catch (Exception ex)
++            {
++                DebugLog("OnInventoryUpdate: " + ex.Message);
++            }
++        }
++
++        // ------------------------------------------------------------------
++        // Main tick
++        // ------------------------------------------------------------------
++        public override void Update()
++        {
++            tick++;
++
++            try
++            {
++                if (!connected)
++                {
++                    if (tick >= nextStateWriteTick)
++                        PersistState();
++                    return;
++                }
++
++                UpdatePosition();
++                DetectServer();
++                TryAutoLoginFallback();
++                ProcessQuizAnswer();
++                ProcessEnter();
++                ProcessContainer();
++                ProcessCheckin();
++
++                if (tick >= nextStateWriteTick)
++                    PersistState();
++            }
++            catch (Exception ex)
++            {
++                DebugLog("Update: " + ex.Message);
++            }
++        }
++
++        // ------------------------------------------------------------------
++        // Server detection (game mode authoritative, position/queue fallback)
++        // ------------------------------------------------------------------
++        private void UpdatePosition()
++        {
++            try
++            {
++                Location loc = GetCurrentLocation();
++                posX = loc.X;
++                posY = loc.Y;
++                posZ = loc.Z;
++            }
++            catch { }
++
++            try
++            {
++                string? dim = World.GetDimension().Name;
++                if (!string.IsNullOrWhiteSpace(dim))
++                    dimension = dim;
++            }
++            catch { }
++        }
++
++        private void DetectServer()
++        {
++            bool gmRead = false;
++            bool gmIsAdventure = false;
++            int gm = -1;
++
++            try
++            {
++                gm = GetGamemode();
++                gmRead = true;
++            }
++            catch { }
++
++            if (gmRead)
++            {
++                if (gm == 2)
++                {
++                    gmIsAdventure = true;
++                    if (!observedAdventureGm)
++                    {
++                        observedAdventureGm = true;
++                        DebugLog("observed adventure game mode (login/queue server)");
++                    }
++                    if (server != "main" && phase != "main" && server != "login")
++                        server = "login";
++                }
++                else if (gm == 0 && server != "main" && phase != "main" && !blocked
++                         && observedAdventureGm && (loggedIn || queueSeen))
++                {
++                    EnterMain("gamemode");
++                }
++            }
++
++            // Fallback: leave the login spawn (0.5, 0.5) for a sustained period.
++            // Do not override an observed adventure game mode; that can be the
++            // server's bot-check teleport, which is handled as an error.
++            bool far = Math.Abs(posX - 0.5) > 0.5 || Math.Abs(posZ - 0.5) > 0.5;
++            bool canUsePositionFallback = server != "main" && phase != "main" && !blocked
++                                          && loggedIn && !gmIsAdventure
++                                          && (phase == "login_success" || phase == "entering" || phase == "queue");
++
++            if (canUsePositionFallback && far)
++            {
++                farFromSpawnTicks++;
++                if (farFromSpawnTicks >= SpawnLeaveTicksForMain)
++                    EnterMain("position");
++            }
++            else
++            {
++                farFromSpawnTicks = 0;
++            }
++        }
++
++        private void EnterMain(string reason)
++        {
++            if (server == "main" && phase == "main")
++                return;
++
++            server = "main";
++            phase = "main";
++            prompt = "none";
++            queuePosition = null;
++            quizQuestion = null;
++            pendingQuestion = null;
++            pendingAnswer = null;
++            enterActive = false;
++            pendingContainerId = -1;
++            farFromSpawnTicks = 0;
++            loggedIn = true;
++            blocked = false;
++            lastError = null;
++
++            if (Config.AutoCheckin && !checkinSent)
++            {
++                checkinSent = true;
++                checkinTick = tick + CheckinDelayTicks;
++            }
++
++            Log(Translations.bot_ai2b2t_main);
++            DebugLog("entered main via " + reason);
++            PersistState();
++        }
++
++        // ------------------------------------------------------------------
++        // Login / register / success / error handling
++        // ------------------------------------------------------------------
++        private void HandleGameText(string raw, TextSource source)
++        {
++            string clean = Clean(raw);
++            if (clean.Length == 0)
++                return;
++
++            DebugLog(source + " text: " + clean);
++
++            if (IsBotCheckText(clean))
++            {
++                OnBotCheck(clean);
++                return;
++            }
++
++            if (blocked)
++                return;
++
++            if (IsLoginSuccessText(clean))
++            {
++                if (!loggedIn && server != "main" && phase != "main")
++                    OnLoginSuccess();
++                return;
++            }
++
++            if (server == "main" || phase == "main")
++                return;
++
++            // Auth prompts and failures are only meaningful before we are logged
++            // in. This keeps stray player chat / scoreboard text from re-sending
++            // /l or flagging an error after the login already succeeded.
++            if (loggedIn)
++                return;
++
++            if (IsRegisterSuccessText(clean))
++            {
++                // /reg was accepted; wait for the login success title.
++                registerSentForPrompt = true;
++                nextRegisterSendTick = tick + RegisterRetryTicks;
++                if (prompt == "register")
++                    prompt = "none";
++                PersistState();
++                return;
++            }
++
++            if (IsAlreadyRegisteredText(clean))
++            {
++                // /reg on an existing account: fall back to /l.
++                registerSentForPrompt = false;
++                nextRegisterSendTick = tick + RegisterRetryTicks;
++                OnLoginPrompt(clean);
++                return;
++            }
++
++            if (IsAuthFailureText(clean))
++            {
++                OnAuthFailure(clean);
++                return;
++            }
++
++            // Login wins when a prompt mentions both login and register, matching
++            // XinMetaPlugin's skipWhen(contains 登陆) on the register step.
++            if (IsLoginPromptText(clean))
++            {
++                OnLoginPrompt(clean);
++                return;
++            }
++
++            if (IsRegisterPromptText(clean))
++            {
++                OnRegisterPrompt(clean);
++                return;
++            }
++        }
++
++        private static bool IsBotCheckText(string text)
++            => text.Contains("被检测为机器人", StringComparison.Ordinal)
++               || text.Contains("机器人限制进入", StringComparison.Ordinal)
++               || text.Contains("检测为机器人", StringComparison.Ordinal);
++
++        private static bool IsLoginSuccessText(string text)
++            => text.Contains("登录成功", StringComparison.Ordinal)
++               || text.Contains("登陆成功", StringComparison.Ordinal)
++               || text.Contains("登錄成功", StringComparison.Ordinal)
++               || text.Contains("登陸成功", StringComparison.Ordinal)
++               || text.IndexOf("login successful", StringComparison.OrdinalIgnoreCase) >= 0
++               || text.IndexOf("successfully logged in", StringComparison.OrdinalIgnoreCase) >= 0
++               || text.IndexOf("you are logged in", StringComparison.OrdinalIgnoreCase) >= 0
++               || text.IndexOf("already logged in", StringComparison.OrdinalIgnoreCase) >= 0
++               || text.Contains("已为您自动登录", StringComparison.Ordinal)
++               || text.Contains("自动登录成功", StringComparison.Ordinal);
++
++        private static bool IsAlreadyRegisteredText(string text)
++            => text.Contains("已注册", StringComparison.Ordinal)
++               || text.Contains("已註冊", StringComparison.Ordinal)
++               || text.Contains("已经注册", StringComparison.Ordinal)
++               || text.Contains("已被注册", StringComparison.Ordinal)
++               || text.Contains("账号已存在", StringComparison.Ordinal)
++               || text.Contains("账户已存在", StringComparison.Ordinal)
++               || text.Contains("已存在", StringComparison.Ordinal)
++               || text.IndexOf("already registered", StringComparison.OrdinalIgnoreCase) >= 0;
++
++        private static bool IsRegisterSuccessText(string text)
++            => text.Contains("注册成功", StringComparison.Ordinal)
++               || text.Contains("註冊成功", StringComparison.Ordinal)
++               || text.IndexOf("register successful", StringComparison.OrdinalIgnoreCase) >= 0
++               || text.IndexOf("registered successfully", StringComparison.OrdinalIgnoreCase) >= 0;
++
++        private static bool IsAuthFailureText(string text)
++            => text.Contains("密码错误", StringComparison.Ordinal)
++               || text.Contains("密码不正确", StringComparison.Ordinal)
++               || text.Contains("密码不正確", StringComparison.Ordinal)
++               || text.Contains("登录失败", StringComparison.Ordinal)
++               || text.Contains("登陆失败", StringComparison.Ordinal)
++               || text.Contains("登錄失敗", StringComparison.Ordinal)
++               || text.Contains("注册失败", StringComparison.Ordinal)
++               || text.Contains("註冊失敗", StringComparison.Ordinal)
++               || text.Contains("账号不存在", StringComparison.Ordinal)
++               || text.Contains("账号或密码", StringComparison.Ordinal)
++               || text.Contains("用户名不存在", StringComparison.Ordinal)
++               || text.Contains("账户不存在", StringComparison.Ordinal)
++               || text.IndexOf("wrong password", StringComparison.OrdinalIgnoreCase) >= 0
++               || text.IndexOf("login failed", StringComparison.OrdinalIgnoreCase) >= 0
++               || text.IndexOf("register failed", StringComparison.OrdinalIgnoreCase) >= 0;
++
++        private static bool IsLoginPromptText(string text)
++            => LoginCommandRegex.IsMatch(text)
++               || text.Contains("登录", StringComparison.Ordinal)
++               || text.Contains("登陆", StringComparison.Ordinal)
++               || text.Contains("登錄", StringComparison.Ordinal)
++               || text.Contains("登陸", StringComparison.Ordinal)
++               || text.IndexOf("/login", StringComparison.OrdinalIgnoreCase) >= 0
++               || text.IndexOf("login", StringComparison.OrdinalIgnoreCase) >= 0;
++
++        private static bool IsRegisterPromptText(string text)
++            => RegisterCommandRegex.IsMatch(text)
++               || text.Contains("注册", StringComparison.Ordinal)
++               || text.Contains("註冊", StringComparison.Ordinal)
++               || text.IndexOf("/register", StringComparison.OrdinalIgnoreCase) >= 0
++               || text.IndexOf("register", StringComparison.OrdinalIgnoreCase) >= 0;
++
++        private void OnLoginPrompt(string clean)
++        {
++            if (server != "main")
++                server = "login";
++
++            if (phase != "register" && phase != "login_success" && phase != "entering" && phase != "queue")
++                phase = "login";
++            prompt = "login";
++            lastError = null;
++            PersistState();
++
++            if (!Config.AutoLogin)
++                return;
++
++            if (loginSentForPrompt && tick < nextLoginSendTick)
++                return;
++
++            TrySendAuth(register: false);
++        }
++
++        private void OnRegisterPrompt(string clean)
++        {
++            if (server != "main")
++                server = "login";
++
++            if (phase != "login_success" && phase != "entering" && phase != "queue")
++                phase = "register";
++            prompt = "register";
++            lastError = null;
++            PersistState();
++
++            if (!Config.AutoRegister)
++                return;
++
++            if (registerSentForPrompt && tick < nextRegisterSendTick)
++                return;
++
++            TrySendAuth(register: true);
++        }
++
++        private void TrySendAuth(bool register)
++        {
++            if (blocked || !connected)
++                return;
++
++            if (string.IsNullOrWhiteSpace(Config.Password))
++            {
++                SetErrorState("missing_password", true,
++                    string.Format(Translations.bot_ai2b2t_error, "missing_password (chatbot password is empty)"));
++                return;
++            }
++
++            if (tick < nextAuthSendTick)
++                return;
++
++            if (register && tick < nextRegisterSendTick)
++                return;
++
++            if (!register && tick < nextLoginSendTick)
++                return;
++
++            if (authSendCount >= Config.AuthMaxAttempts)
++            {
++                SetErrorState("auth_attempts_exceeded", true,
++                    string.Format(Translations.bot_ai2b2t_error, "auth_attempts_exceeded"));
++                return;
++            }
++
++            string password = Config.Password;
++            string command = register
++                ? "/reg " + password + " " + password
++                : "/l " + password;
++
++            try
++            {
++                // Call McClient.SendText directly: ChatBot.SendText would log the
++                // full command, including the password.
++                Handler.SendText(command);
++            }
++            catch (Exception ex)
++            {
++                DebugLog("send auth failed: " + ex.Message);
++                return;
++            }
++
++            authSendCount++;
++            nextAuthSendTick = tick + GlobalAuthGapTicks;
++            if (register)
++            {
++                registerSentForPrompt = true;
++                nextRegisterSendTick = tick + Math.Max(Config.AuthRetryTicks, RegisterRetryTicks);
++            }
++            else
++            {
++                loginSentForPrompt = true;
++                nextLoginSendTick = tick + Config.AuthRetryTicks;
++            }
++
++            Log(string.Format(Translations.bot_ai2b2t_auth_sent, register ? "register" : "login"));
++            DebugLog("sent " + (register ? "register" : "login") + " command");
++        }
++
++        private void OnLoginSuccess()
++        {
++            loggedIn = true;
++            server = "login";
++            phase = "login_success";
++            prompt = Config.AutoEnter ? "compass" : "none";
++            lastError = null;
++            blocked = false;
++
++            authSendCount = 0;
++            loginSentForPrompt = false;
++            registerSentForPrompt = false;
++
++            if (Config.AutoEnter)
++            {
++                enterActive = true;
++                enterAttempts = 0;
++                enterNextTick = tick + Config.EnterDelayTicks;
++                lastEnterUseTick = long.MinValue / 4;
++                joinHotbarSlot = 2;
++            }
++
++            Log(Translations.bot_ai2b2t_login_success);
++            PersistState();
++        }
++
++        private void OnAuthFailure(string clean)
++        {
++            SetErrorState(clean, true, string.Format(Translations.bot_ai2b2t_error, clean));
++        }
++
++        private void OnBotCheck(string clean)
++        {
++            SetErrorState(clean, true, string.Format(Translations.bot_ai2b2t_bot_check, clean));
++        }
++
++        private void SetErrorState(string error, bool block, string logMessage)
++        {
++            lastError = error;
++            phase = "error";
++            prompt = "none";
++            blocked = block;
++            enterActive = false;
++            pendingAnswer = null;
++            pendingQuestion = null;
++            pendingContainerId = -1;
++            Log(logMessage);
++            PersistState();
++        }
++
++        // ------------------------------------------------------------------
++        // Queue position / overlay
++        // ------------------------------------------------------------------
++        private void HandleOverlayText(string raw)
++        {
++            string clean = Clean(raw);
++            if (clean.Length == 0)
++                return;
++
++            DebugLog("Overlay text: " + clean);
++
++            if (IsBotCheckText(clean))
++            {
++                OnBotCheck(clean);
++                return;
++            }
++
++            TryUpdateQueue(clean);
++
++            // Some servers also deliver login hints in the action bar.
++            if (!blocked && server != "main" && phase != "main")
++                HandleGameText(clean, TextSource.Overlay);
++        }
++
++        private bool TryUpdateQueue(string clean)
++        {
++            if (server == "main" || phase == "main" || blocked)
++                return false;
++
++            Match match = QueuePositionRegex.Match(clean);
++            bool isQueue = match.Success || QueueWordRegex.IsMatch(clean);
++            if (!isQueue)
++                return false;
++
++            bool changed = false;
++            if (!queueSeen)
++            {
++                queueSeen = true;
++                changed = true;
++            }
++
++            if (phase != "queue")
++            {
++                phase = "queue";
++                enterActive = false;
++                changed = true;
++            }
++
++            if (prompt == "compass" || prompt == "login" || prompt == "register")
++            {
++                prompt = pendingAnswer != null ? "quiz" : "none";
++                changed = true;
++            }
++
++            if (match.Success && int.TryParse(match.Groups[1].Value, out int position))
++            {
++                if (queuePosition != position)
++                {
++                    queuePosition = position;
++                    changed = true;
++                    Log(string.Format(Translations.bot_ai2b2t_queue, position));
++                }
++            }
++
++            if (changed)
++                PersistState();
++
++            return true;
++        }
++
++        // ------------------------------------------------------------------
++        // Quiz
++        // ------------------------------------------------------------------
++        private void HandleQuizLine(string clean)
++        {
++            if (blocked || phase == "main" || server == "main")
++                return;
++
++            int separator = clean.IndexOfAny(new[] { '丨', '｜', '|' });
++            if (separator <= 0 || separator >= clean.Length - 1)
++                return;
++
++            string question = clean[..separator].Trim();
++            string options = clean[(separator + 1)..].Trim();
++            if (question.Length < 2 || options.Length < 2)
++                return;
++
++            QuizEntry? entry = FindQuizEntry(question);
++            if (entry is null)
++                return;
++
++            // Deduplicate the exact same line arriving more than once in a short
++            // window (e.g. repeated title/chat delivery).
++            if (lastQuizLine == clean && tick - lastQuizLineTick < QuizDedupeTicks)
++                return;
++
++            lastQuizLine = clean;
++            lastQuizLineTick = tick;
++
++            string? answer = ExtractAnswerLetter(entry, options);
++            if (answer is null)
++            {
++                DebugLog("quiz question matched but no answer letter: " + question);
++                return;
++            }
++
++            bool changed = false;
++
++            if (!queueSeen)
++            {
++                queueSeen = true;
++                changed = true;
++            }
++
++            if (phase != "queue" && phase != "main")
++            {
++                phase = "queue";
++                enterActive = false;
++                changed = true;
++            }
++
++            quizQuestion = question;
++            changed = true;
++
++            if (Config.AutoQuiz)
++            {
++                prompt = "quiz";
++                pendingQuestion = question;
++                pendingAnswer = answer;
++                pendingAnswerTick = tick + Config.QuizDelayTicks;
++            }
++            else
++            {
++                prompt = "quiz";
++            }
++
++            DebugLog("quiz matched: " + question + " -> " + answer);
++
++            if (changed)
++                PersistState();
++        }
++
++        private void ProcessQuizAnswer()
++        {
++            if (pendingAnswer is null || pendingQuestion is null)
++                return;
++
++            if (tick < pendingAnswerTick)
++                return;
++
++            string question = pendingQuestion;
++            string answer = pendingAnswer;
++            pendingQuestion = null;
++            pendingAnswer = null;
++
++            bool sent = false;
++            try
++            {
++                SendText(answer);
++                sent = true;
++            }
++            catch (Exception ex)
++            {
++                DebugLog("quiz send failed: " + ex.Message);
++            }
++
++            if (sent)
++            {
++                lastAnswer = answer;
++                quizQuestion = question;
++                Log(string.Format(Translations.bot_ai2b2t_quiz_answer, answer, question));
++            }
++
++            if (prompt == "quiz")
++                prompt = "none";
++
++            PersistState();
++        }
++
++        private static QuizEntry? FindQuizEntry(string question)
++        {
++            string normalized = NormalizeQuestion(question);
++            if (normalized.Length == 0)
++                return null;
++
++            QuizEntry? best = null;
++            int bestLength = 0;
++
++            foreach (QuizEntry entry in QuizBank)
++            {
++                if (string.IsNullOrEmpty(entry.Question))
++                    continue;
++
++                string bankQuestion = NormalizeQuestion(entry.Question);
++                if (bankQuestion.Length == 0)
++                    continue;
++
++                if (normalized == bankQuestion)
++                    return entry;
++
++                if (bankQuestion.Length >= 4 && normalized.Contains(bankQuestion, StringComparison.Ordinal) && bankQuestion.Length > bestLength)
++                {
++                    best = entry;
++                    bestLength = bankQuestion.Length;
++                }
++            }
++
++            if (best is not null)
++                return best;
++
++            foreach (QuizEntry entry in QuizBank)
++            {
++                if (string.IsNullOrEmpty(entry.Keyword))
++                    continue;
++
++                string keyword = NormalizeQuestion(entry.Keyword);
++                if (keyword.Length >= 2 && normalized.Contains(keyword, StringComparison.Ordinal) && keyword.Length > bestLength)
++                {
++                    best = entry;
++                    bestLength = keyword.Length;
++                }
++            }
++
++            return best;
++        }
++
++        private static string? ExtractAnswerLetter(QuizEntry entry, string options)
++        {
++            if (!string.IsNullOrEmpty(entry.Pattern))
++            {
++                try
++                {
++                    Match match = Regex.Match(options, entry.Pattern, RegexOptions.IgnoreCase);
++                    if (match.Success && match.Groups.Count > 1)
++                    {
++                        string letter = match.Groups[1].Value.Trim();
++                        if (IsOptionLetter(letter))
++                            return letter.ToUpperInvariant();
++                    }
++                }
++                catch { }
++            }
++
++            // Parse "A.xxx B.yyy C.zzz D.www" and find the option whose value is
++            // the known answer. This covers the G_ues keyword questions and any
++            // formatting variation where the regex does not match.
++            MatchCollection markers = OptionMarkerRegex.Matches(options);
++            for (int i = 0; i < markers.Count; i++)
++            {
++                Match marker = markers[i];
++                string letter = marker.Groups["letter"].Value;
++                if (!IsOptionLetter(letter))
++                    continue;
++
++                int start = marker.Index + marker.Length;
++                int end = i + 1 < markers.Count ? markers[i + 1].Index : options.Length;
++                if (end <= start)
++                    continue;
++
++                string value = NormalizeOptionValue(options[start..end]);
++                if (OptionValueMatches(value, entry.AnswerValue))
++                    return letter.ToUpperInvariant();
++            }
++
++            return null;
++        }
++
++        private static bool IsOptionLetter(string letter)
++        {
++            if (letter.Length != 1)
++                return false;
++            char c = char.ToUpperInvariant(letter[0]);
++            return c is >= 'A' and <= 'D';
++        }
++
++        private static string NormalizeQuestion(string text)
++        {
++            string clean = Clean(text);
++            clean = clean.Replace('？', '?')
++                         .Replace('：', ':')
++                         .Replace('，', ',')
++                         .Replace('！', '!')
++                         .Replace('　', ' ');
++            clean = WhitespaceRegex.Replace(clean, string.Empty);
++            return clean.ToLowerInvariant();
++        }
++
++        private static string NormalizeOptionValue(string text)
++        {
++            string clean = Clean(text);
++            clean = clean.Trim(' ', '\t', '\r', '\n', '.', '．', '、', '，', ',', ';', '；', '。', ':', '：', '|', '丨');
++            clean = WhitespaceRegex.Replace(clean, string.Empty);
++            return clean.ToLowerInvariant();
++        }
++
++        private static bool OptionValueMatches(string value, string answerValue)
++        {
++            string answer = NormalizeOptionValue(answerValue);
++            if (value.Length == 0 || answer.Length == 0)
++                return false;
++            if (value == answer)
++                return true;
++            if (answer.Length >= 2 && (value.StartsWith(answer, StringComparison.Ordinal) || answer.StartsWith(value, StringComparison.Ordinal)))
++                return true;
++            return false;
++        }
++
++        // ------------------------------------------------------------------
++        // Compass / join item
++        // ------------------------------------------------------------------
++        private void TryAutoLoginFallback()
++        {
++            if (!Config.AutoLogin || !Config.AutoEnter || blocked || loggedIn)
++                return;
++            if (server == "main" || phase == "main" || phase == "disconnected" || phase == "error")
++                return;
++            if (prompt == "login" || prompt == "register" || phase == "login" || phase == "register")
++                return;
++            if (loginFallbackTried)
++            {
++                if (!loginFallbackTried || fallbackEnterAtTick <= 0 || tick < fallbackEnterAtTick)
++                    return;
++                // Mirror the user's original pearl bot: send /l, wait ~2.5s,
++                // then use the hotbar join item even if no success text arrived.
++                DebugLog("fallback: using join item without login success title");
++                loggedIn = true;
++                phase = "entering";
++                prompt = "compass";
++                enterActive = true;
++                enterAttempts = 0;
++                enterNextTick = tick + 10;
++                joinHotbarSlot = 2;
++                PersistState();
++                return;
++            }
++            if (joinTick <= 0 || tick - joinTick < 80)
++                return;
++
++            loginFallbackTried = true;
++            DebugLog("no login prompt after 4s; sending /l and preparing to use compass");
++            TrySendAuth(register: false);
++            fallbackEnterAtTick = tick + 50;
++        }
++
++        private void ProcessEnter()
++        {
++            if (!enterActive)
++                return;
++
++            if (blocked || phase == "main" || server == "main" || phase == "disconnected" || phase == "error")
++            {
++                enterActive = false;
++                return;
++            }
++
++            if (queueSeen)
++            {
++                enterActive = false;
++                return;
++            }
++
++            if (enterAttempts >= Config.EnterMaxAttempts)
++            {
++                enterActive = false;
++                DebugLog("join item attempts exhausted");
++                return;
++            }
++
++            if (tick < enterNextTick)
++                return;
++
++            if (tick - lastEnterUseTick < Config.EnterDelayTicks)
++            {
++                enterNextTick = lastEnterUseTick + Config.EnterDelayTicks;
++                return;
++            }
++
++            int slot = FindJoinHotbarSlot();
++            if (slot < 0)
++                slot = joinHotbarSlot;
++
++            bool changed = false;
++            try { changed = ChangeSlot((short)slot); }
++            catch (Exception ex) { DebugLog("ChangeSlot failed: " + ex.Message); }
++
++            bool used = false;
++            try { used = UseItemInHand(); }
++            catch (Exception ex) { DebugLog("UseItemInHand failed: " + ex.Message); }
++
++            lastEnterUseTick = tick;
++            enterAttempts++;
++            enterNextTick = tick + Config.EnterRetryTicks;
++
++            if (phase == "login_success")
++                phase = "entering";
++            if (prompt != "quiz")
++                prompt = "compass";
++
++            Log(string.Format(Translations.bot_ai2b2t_join_use, slot));
++            DebugLog("use join item slot=" + slot + " changed=" + changed + " used=" + used + " attempt=" + enterAttempts);
++            PersistState();
++        }
++
++        private int FindJoinHotbarSlot()
++        {
++            try
++            {
++                if (!GetInventoryEnabled())
++                    return -1;
++
++                Container inventory = GetPlayerInventory();
++                if (inventory?.Items is null)
++                    return -1;
++
++                StringBuilder seen = new();
++                for (int hotbar = 0; hotbar < 9; hotbar++)
++                {
++                    int inventorySlot = 36 + hotbar;
++                    if (!inventory.Items.TryGetValue(inventorySlot, out Item? item) || item is null || item.IsEmpty)
++                        continue;
++
++                    seen.Append(hotbar).Append(':').Append(ItemText(item)).Append("; ");
++                    if (IsJoinItem(item))
++                    {
++                        DebugLog("hotbar items: " + seen);
++                        return hotbar;
++                    }
++                }
++                DebugLog("hotbar items (no join item): " + seen);
++            }
++            catch (Exception ex)
++            {
++                DebugLog("FindJoinHotbarSlot: " + ex.Message);
++            }
++
++            return -1;
++        }
++
++        private static string ItemText(Item item)
++        {
++            StringBuilder sb = new();
++            try { sb.Append(Clean(item.DisplayName)); } catch { }
++            sb.Append(' ');
++            try { sb.Append(Clean(item.ToString())); } catch { }
++            sb.Append(' ');
++            try { sb.Append(Clean(item.GetTypeString())); } catch { }
++            return Clean(sb.ToString());
++        }
++
++        private static bool IsCompassItem(Item item)
++        {
++            try
++            {
++                if (item.Type == ItemType.Compass)
++                    return true;
++            }
++            catch { }
++
++            string text = ItemText(item);
++            return text.IndexOf("compass", StringComparison.OrdinalIgnoreCase) >= 0
++                   || text.Contains("指南针", StringComparison.Ordinal);
++        }
++
++        private static bool IsJoinItem(Item item)
++        {
++            if (IsCompassItem(item))
++                return true;
++
++            string text = ItemText(item);
++            return text.IndexOf("compass", StringComparison.OrdinalIgnoreCase) >= 0
++                   || text.Contains("指南针", StringComparison.Ordinal)
++                   || text.IndexOf("join", StringComparison.OrdinalIgnoreCase) >= 0
++                   || text.IndexOf("game", StringComparison.OrdinalIgnoreCase) >= 0
++                   || text.Contains("加入", StringComparison.Ordinal)
++                   || text.Contains("游戏", StringComparison.Ordinal)
++                   || text.Contains("開始遊戲", StringComparison.Ordinal)
++                   || text.Contains("开始游戏", StringComparison.Ordinal);
++        }
++
++        // ------------------------------------------------------------------
++        // Login server container GUI ("加入游戏")
++        // ------------------------------------------------------------------
++        private bool CanUseJoinGui()
++        {
++            return Config.ClickJoinContainer
++                   && Config.AutoEnter
++                   && connected
++                   && loggedIn
++                   && !blocked
++                   && server != "main"
++                   && phase != "main"
++                   && phase != "disconnected"
++                   && phase != "error";
++        }
++
++        private void ScheduleContainerCheck(int inventoryId)
++        {
++            if (inventoryId == pendingContainerId)
++            {
++                if (nextContainerCheckTick > tick + 5)
++                    nextContainerCheckTick = tick + 5;
++                return;
++            }
++
++            pendingContainerId = inventoryId;
++            containerClicks = 0;
++            nextContainerCheckTick = tick + 6;
++        }
++
++        private void ProcessContainer()
++        {
++            if (pendingContainerId < 0 || tick < nextContainerCheckTick)
++                return;
++
++            if (!CanUseJoinGui())
++            {
++                pendingContainerId = -1;
++                return;
++            }
++
++            Container? container = null;
++            try
++            {
++                Dictionary<int, Container> inventories = GetInventories();
++                if (inventories is not null)
++                    inventories.TryGetValue(pendingContainerId, out container);
++            }
++            catch (Exception ex)
++            {
++                DebugLog("ProcessContainer lookup: " + ex.Message);
++            }
++
++            if (container is null)
++            {
++                pendingContainerId = -1;
++                return;
++            }
++
++            if (containerClicks >= ContainerMaxClicks)
++            {
++                pendingContainerId = -1;
++                return;
++            }
++
++            if (tick - lastContainerClickTick < ContainerClickGapTicks)
++            {
++                nextContainerCheckTick = tick + 5;
++                return;
++            }
++
++            int? clickSlot = FindContainerClickSlot(container);
++            if (clickSlot is null)
++            {
++                // Wait for an inventory update; do not keep polling forever.
++                pendingContainerId = -1;
++                return;
++            }
++
++            bool clicked = false;
++            try
++            {
++                clicked = WindowAction(pendingContainerId, clickSlot.Value, WindowActionType.LeftClick);
++            }
++            catch (Exception ex)
++            {
++                DebugLog("WindowAction failed: " + ex.Message);
++            }
++
++            if (!clicked)
++            {
++                pendingContainerId = -1;
++                return;
++            }
++
++            lastContainerClickTick = tick;
++            containerClicks++;
++            nextContainerCheckTick = tick + ContainerCheckRetryTicks;
++
++            Log(string.Format(Translations.bot_ai2b2t_container_click, pendingContainerId, clickSlot.Value));
++            DebugLog("container click id=" + pendingContainerId + " slot=" + clickSlot.Value
++                     + " title=" + Clean(container.Title ?? string.Empty));
++            PersistState();
++        }
++
++        private int? FindContainerClickSlot(Container container)
++        {
++            if (container.Items is null)
++                return null;
++
++            string title = Clean(container.Title ?? string.Empty);
++            bool titleMatches = title.Length > 0
++                                && (title.IndexOf("game", StringComparison.OrdinalIgnoreCase) >= 0
++                                    || title.Contains("游戏", StringComparison.Ordinal)
++                                    || title.Contains("遊戲", StringComparison.Ordinal)
++                                    || title.Contains("加入", StringComparison.Ordinal)
++                                    || title.Contains("戏", StringComparison.Ordinal)
++                                    || title.Contains("戲", StringComparison.Ordinal)
++                                    || title.Contains("队", StringComparison.Ordinal)
++                                    || title.Contains("隊", StringComparison.Ordinal)
++                                    || title.Contains("入", StringComparison.Ordinal)
++                                    || title.IndexOf("menu", StringComparison.OrdinalIgnoreCase) >= 0
++                                    || title.Contains("菜单", StringComparison.Ordinal)
++                                    || title.Contains("選單", StringComparison.Ordinal)
++                                    || title.Contains("选择", StringComparison.Ordinal)
++                                    || title.Contains("服务器", StringComparison.Ordinal));
++
++            int topSlots = 0;
++            try { topSlots = Math.Max(0, container.Type.SlotCount() - 36); }
++            catch { topSlots = 27; }
++
++            int bestSlot = -1;
++            int bestPriority = int.MaxValue;
++
++            foreach (KeyValuePair<int, Item> pair in container.Items)
++            {
++                int slot = pair.Key;
++                Item? item = pair.Value;
++                if (item is null || item.IsEmpty)
++                    continue;
++
++                string text = ItemText(item);
++
++                // The server records the join hotbar slot from a "加入游戏" item.
++                if (text.Contains("加入游戏", StringComparison.Ordinal) || text.Contains("加入遊戲", StringComparison.Ordinal))
++                    joinHotbarSlot = slot % 9;
++
++                if (slot < 0 || slot >= topSlots)
++                    continue;
++
++                int priority = int.MaxValue;
++                if (text.Contains("加入游戏", StringComparison.Ordinal) || text.Contains("加入遊戲", StringComparison.Ordinal))
++                    priority = 0;
++                else if (text.Contains("加入", StringComparison.Ordinal)
++                         || text.Contains("进入游戏", StringComparison.Ordinal)
++                         || text.Contains("開始遊戲", StringComparison.Ordinal)
++                         || text.Contains("开始游戏", StringComparison.Ordinal)
++                         || text.IndexOf("join", StringComparison.OrdinalIgnoreCase) >= 0)
++                    priority = 1;
++                else if (IsCompassItem(item))
++                    priority = 2;
++                else if (text.IndexOf("game", StringComparison.OrdinalIgnoreCase) >= 0
++                         || text.Contains("游戏", StringComparison.Ordinal)
++                         || text.Contains("遊戲", StringComparison.Ordinal)
++                         || text.Contains("戏", StringComparison.Ordinal)
++                         || text.Contains("戏", StringComparison.Ordinal)
++                         || text.Contains("队", StringComparison.Ordinal)
++                         || text.Contains("入", StringComparison.Ordinal))
++                    priority = 3;
++
++                if (priority < bestPriority)
++                {
++                    bestPriority = priority;
++                    bestSlot = slot;
++                }
++            }
++
++            if (bestSlot >= 0)
++                return bestSlot;
++
++            // XinMetaPlugin fallback: if the GUI title looks like a join menu,
++            // slot 4 is the join button when it holds an item.
++            if (titleMatches && topSlots > 4
++                && container.Items.TryGetValue(4, out Item? fallbackItem)
++                && fallbackItem is not null && !fallbackItem.IsEmpty)
++            {
++                return 4;
++            }
++
++            return null;
++        }
++
++        // ------------------------------------------------------------------
++        // Optional /qiandao
++        // ------------------------------------------------------------------
++        private void ProcessCheckin()
++        {
++            if (!Config.AutoCheckin || checkinTick <= 0 || tick < checkinTick)
++                return;
++
++            checkinTick = 0;
++
++            try
++            {
++                Handler.SendText("/qiandao");
++                Log(Translations.bot_ai2b2t_checkin_sent);
++            }
++            catch (Exception ex)
++            {
++                DebugLog("checkin failed: " + ex.Message);
++            }
++        }
++
++        // ------------------------------------------------------------------
++        // State file
++        // ------------------------------------------------------------------
++        private void PersistState()
++        {
++            lock (stateLock)
++            {
++                try
++                {
++                    int online = 0;
++                    try
++                    {
++                        string[] players = GetOnlinePlayers();
++                        if (players is not null)
++                            online = players.Length;
++                    }
++                    catch { }
++
++                    StateSnapshot snapshot = new()
++                    {
++                        Account = accountName,
++                        Phase = phase,
++                        Connected = connected,
++                        LoggedIn = loggedIn,
++                        Server = server,
++                        QueuePosition = queuePosition,
++                        Position = new PositionSnapshot
++                        {
++                            X = Math.Round(posX, 3),
++                            Y = Math.Round(posY, 3),
++                            Z = Math.Round(posZ, 3),
++                            Dimension = dimension,
++                        },
++                        OnlinePlayers = online,
++                        Prompt = prompt,
++                        QuizQuestion = quizQuestion,
++                        LastAnswer = lastAnswer,
++                        LastError = lastError,
++                        Threats = new Dictionary<string, ThreatSnapshot>(threats, StringComparer.OrdinalIgnoreCase),
++                        RecentDamage = recentDamage.Skip(Math.Max(0, recentDamage.Count - 12)).ToList(),
++                        UpdatedAt = DateTimeOffset.UtcNow.ToString("o"),
++                    };
++
++                    string json = JsonSerializer.Serialize(snapshot, JsonOptions);
++
++                    string? directory = Path.GetDirectoryName(statePath);
++                    if (!string.IsNullOrEmpty(directory))
++                        Directory.CreateDirectory(directory);
++
++                    string tempPath = statePath + ".tmp";
++                    File.WriteAllText(tempPath, json, Utf8NoBom);
++                    File.Move(tempPath, statePath, true);
++
++                    stateWriteErrorLogged = false;
++                    nextStateWriteTick = tick + StateWriteIntervalTicks;
++                }
++                catch (Exception ex)
++                {
++                    if (!stateWriteErrorLogged)
++                    {
++                        stateWriteErrorLogged = true;
++                        try
++                        {
++                            Log(string.Format(Translations.bot_ai2b2t_state_write_failed, statePath, ex.Message));
++                        }
++                        catch { }
++                    }
++                }
++            }
++        }
++
++        // ------------------------------------------------------------------
++        // Helpers
++        // ------------------------------------------------------------------
++        private static string Clean(string? text)
++        {
++            if (string.IsNullOrEmpty(text))
++                return string.Empty;
++            return GetVerbatim(text).Replace('\u00a0', ' ').Trim();
++        }
++
++        private static bool IsPlayerChat(string raw)
++        {
++            try
++            {
++                string message = string.Empty;
++                string sender = string.Empty;
++                if (IsPrivateMessage(raw, ref message, ref sender))
++                    return true;
++                message = string.Empty;
++                sender = string.Empty;
++                if (IsChatMessage(raw, ref message, ref sender))
++                    return true;
++            }
++            catch { }
++
++            return false;
++        }
++
++        private void Log(string message)
++        {
++            try { LogToConsole(message); }
++            catch { }
++        }
++
++        private void DebugLog(string message)
++        {
++            if (!Config.Debug)
++                return;
++            Log(string.Format(Translations.bot_ai2b2t_debug, message));
++        }
++    }
++}
+diff --git a/MinecraftClient/ChatBots/G_ues的机器人.cs b/MinecraftClient/ChatBots/G_ues的机器人.cs
+new file mode 100644
+index 00000000..9a8bd644
+--- /dev/null
++++ b/MinecraftClient/ChatBots/G_ues的机器人.cs
+@@ -0,0 +1,1051 @@
++namespace MinecraftClient.ChatBots { 
++using MinecraftClient;
++using MinecraftClient.ChatBots;
++using MinecraftClient.Mapping;
++using MinecraftClient.Physics;
++using MinecraftClient.Scripting;
++using System;
++using System.Collections;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Text;
++using System.Text.Json;
++using System.Text.RegularExpressions;
++using Tomlet.Attributes;
++
++public class G_ues的机器人 : ChatBot
++{
++    
++	private static string ToBoldMathDigits(string input)
++	{
++		if (string.IsNullOrEmpty(input))
++			return input;
++		var sb = new StringBuilder(input.Length);
++		foreach (char c in input)
++		{
++			if (c >= '0' && c <= '9')
++			{
++				switch (c)
++				{
++					case '0': sb.Append("𝟎"); break;
++					case '1': sb.Append("𝟏"); break;
++					case '2': sb.Append("𝟐"); break;
++					case '3': sb.Append("𝟑"); break;
++					case '4': sb.Append("𝟒"); break;
++					case '5': sb.Append("𝟓"); break;
++					case '6': sb.Append("𝟔"); break;
++					case '7': sb.Append("𝟕"); break;
++					case '8': sb.Append("𝟖"); break;
++					case '9': sb.Append("𝟗"); break;
++					default: sb.Append(c); break;
++				}
++            }
++			else
++			{
++				sb.Append(c);
++			}
++		}
++		return sb.ToString();
++	}
++	
++	private static readonly JsonSerializerOptions JsonOptions = new()
++	{
++		WriteIndented = true,
++		Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
++	};
++    
++	private const string filename = "7.珍珠点.json";
++	private const string filename2 = "6.珍珠点管理员.txt";
++	private const string filename3 = "8.珍珠点用户.txt";
++	private static readonly Regex PrivateChatRegex = new(@"^来自\s+(.+?):\s*(.+)$", RegexOptions.Compiled);
++	private static readonly Regex PrivateChatRegex2 = new(@"^[-]?\d+$", RegexOptions.Compiled);
++    private int count;  
++	private int count1; 
++	private static int Delay_; 
++	private static int Delay_0; 
++	private int count2; 
++	private int count_4; 
++	private int count_5 = 3000; 
++    private bool serverLoginDone; 
++	private string[] onlinePlayers = { "Player1", "Player2" }; 
++    private string[] texts = File.ReadAllLines(Settings.Config.AppVar.ExpandVars(Config.File)); 	
++    private string[] usef = File.ReadAllLines(Settings.Config.AppVar.ExpandVars(Config.File2));  
++    private string[] bannames = File.ReadAllLines(Settings.Config.AppVar.ExpandVars(Config.File3));  
++	private string[] bannames1 = File.ReadAllLines(Settings.Config.AppVar.ExpandVars(Config.File5)); 
++	private string[] texts2 = File.ReadAllLines(Settings.Config.AppVar.ExpandVars(Config.File4));  
++    private Random random = new Random(); 
++    private string rp = "abc"; 
++    private string dic = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"; 
++    private string dic2 = "abc"; 
++	private string dic3 = "abc"; 
++	private string dic4 = "abc"; 
++	private string dic5 = "abc"; 
++    private static bool fp_ = true;  
++	private static bool fp1_ = true; 
++	private static bool fp2_ = true; 
++	private bool fp = true;  
++	private bool fp1 = true; 
++	private Location botLocation; 
++	private bool qb = false; 
++	private string[] errorKeywords = new string[]
++	{
++		"服务器出现故障",
++		"正在维护中",
++		"Exception Connecting: ReadTimeoutException : null",
++		"您被检测为机器人限制进入"
++	};	
++	private Dictionary<string, string> TK = new Dictionary<string, string>
++	{
++        {"红石火把", "15"},
++        {"猪被闪电", "僵尸猪人"},
++        {"小箱子能", "27"},
++        {"本服务器开服年份", "2020"},
++        {"爬行者被闪电", "高压爬行者"},
++        {"大箱子能", "54"},
++        {"羊驼会主动", "不会"},
++        {"无限水", "3"},
++        {"挖掘速度最快", "金镐"},
++        {"凋灵死后", "下界之星"},
++        {"苦力怕的官方", "爬行者"},
++        {"南瓜的生长", "不需要"},
++        {"定位末地", "0"}
++    };
++    [TomlDoNotInlineObject]
++	
++	
++    public class Configs
++    {
++		
++        [NonSerialized]
++        private const string BotName = "G_ues的机器人";
++        public bool Enabled = false;
++        public string File = "2.私聊宣传语.txt";
++        public string File2 = "1.用户文件.txt";
++        public string File3 = "3.私聊黑名单.txt";
++        public string File4 = "4.公屏宣传语.txt";		
++		public string File5 = "5.公屏黑名单.txt";
++		[TomlInlineComment("（单位：秒/条）")]
++        public double Delay = 2.5; 
++        public int rcl = 0; 
++		public int rcl1 = 0; 
++		[TomlInlineComment("（单位：秒/条）")]
++		public double Delay1 = 20; 
++        public int rcl2 = 0; 
++		public int rcl3 = 0; 
++		
++        public void OnSettingUpdate() 
++        {
++			
++            if (File == null)
++            {
++                File = string.Empty;
++            }
++            if (File2 == null)
++            {
++                File2 = string.Empty;
++            }
++            if (File3 == null)
++            {
++                File3 = string.Empty;
++            }
++			if (File4 == null)
++            {
++                File4 = string.Empty;
++            }
++			if (File5 == null)
++            {
++                File5 = string.Empty;
++            }
++
++            // The promotion bot needs its external text files; a generated
++            // ai2b2t config does not ship them. Skip the file-driven setup instead
++            // of throwing while the config is being loaded.
++            try
++            {
++                if (!System.IO.File.Exists(Settings.Config.AppVar.ExpandVars(File))
++                    || !System.IO.File.Exists(Settings.Config.AppVar.ExpandVars(File2))
++                    || !System.IO.File.Exists(Settings.Config.AppVar.ExpandVars(File3))
++                    || !System.IO.File.Exists(Settings.Config.AppVar.ExpandVars(File4))
++                    || !System.IO.File.Exists(Settings.Config.AppVar.ExpandVars(File5)))
++                    return;
++            }
++            catch
++            {
++                return;
++            }
++			
++            int rl = 0; 
++			int rl1 = 0; 
++            double result = 7.0;  
++			int rl2 = 0; 
++			int rl3 = 0; 
++            double result1 = 20.0;  
++			
++			
++            string[] array = System.IO.File.ReadAllLines(Settings.Config.AppVar.ExpandVars(Config.File2));
++			
++			
++            if (array.Length == 30)
++            {
++                if (array[1].Length > 0)
++                {
++                    Settings.InternalConfig.Account.Login = array[1]; 
++                    Console.ForegroundColor = ConsoleColor.Green;
++                    Console.WriteLine("成功设置用户名");
++                    Console.ForegroundColor = ConsoleColor.Gray;
++                }
++                else
++                {
++                    Console.ForegroundColor = ConsoleColor.Red;
++                    Console.WriteLine("请在“1.用户文件.txt“里设置用户名。");
++                    Console.ForegroundColor = ConsoleColor.Gray;
++                }
++                if (array[4].Length > 0)
++                {
++                    Console.ForegroundColor = ConsoleColor.Green;
++                    Console.WriteLine("成功设置密码");
++                    Console.ForegroundColor = ConsoleColor.Gray;
++                }
++                else
++                {
++                    Console.ForegroundColor = ConsoleColor.Red;
++                    Console.WriteLine("请在“1.用户文件.txt“里设置密码。");
++                    Console.ForegroundColor = ConsoleColor.Gray;
++                }
++				
++				
++                bool num = double.TryParse(array[7], out result);
++                bool num2 = int.TryParse(array[10], out rl);
++				bool num3 = int.TryParse(array[13], out rl1);
++                    Delay = result; 
++					Delay_ = Settings.DoubleToTick(Delay);
++                    rcl = rl; 
++					rcl1 = rl1; 
++				bool num4 = double.TryParse(array[18], out result1);
++                bool num5 = int.TryParse(array[21], out rl2);
++				bool num6 = int.TryParse(array[24], out rl3);
++                    Delay1 = result1; 
++					Delay_0 = Settings.DoubleToTick(Delay1);
++                    rcl2 = rl2; 
++					rcl3 = rl3; 
++				
++                
++                if (num)
++                {
++					if (Delay == 0)
++					{
++						fp_ = false;
++						Console.ForegroundColor = ConsoleColor.Green;
++						Console.WriteLine("已关闭私聊宣传");
++						Console.ForegroundColor = ConsoleColor.Gray;
++					}
++					else
++					{
++						fp_ = true;
++						Console.ForegroundColor = ConsoleColor.Green;
++						Console.WriteLine("私聊宣传速度设置为：" + Delay + " 秒每条");
++						Console.ForegroundColor = ConsoleColor.Gray;
++						if (num2)
++						{
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("私聊宣传语前缀随机字符长度为:" + rcl);
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						else
++						{
++							Console.ForegroundColor = ConsoleColor.Red;
++							Console.WriteLine("私聊宣传语前缀字符长度不能设置成非整数的字符");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						if (num3)
++						{
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("私聊宣传语后缀随机字符长度为:" + rcl1);
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						else
++						{
++							Console.ForegroundColor = ConsoleColor.Red;
++							Console.WriteLine("私聊宣传语后缀字符长度不能设置成非整数的字符");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						
++						
++						if (System.IO.File.ReadAllLines(Settings.Config.AppVar.ExpandVars(Config.File)).Length == 0)
++						{
++							Console.ForegroundColor = ConsoleColor.Red;
++							Console.WriteLine("请在2.私聊宣传语.txt文件里设置私聊宣传语。(一行一句)");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						else
++						{
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("成功设置私聊宣传语");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						
++						
++						if (System.IO.File.ReadAllLines(Settings.Config.AppVar.ExpandVars(Config.File3)).Length == 0)
++						{
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("私聊黑名单为空");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						else
++						{
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("成功加载私聊黑名单");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++					}
++                }
++                else
++                {
++                    Console.ForegroundColor = ConsoleColor.Red;
++                    Console.WriteLine("私聊宣传速度不能设置成非数字的字符");
++                    Console.ForegroundColor = ConsoleColor.Gray;
++                }
++
++				
++				if (num4)
++                {
++					if(Delay1 == 0)
++					{
++						fp1_ = false;
++						Console.ForegroundColor = ConsoleColor.Green;
++						Console.WriteLine("已关闭公屏宣传");
++						Console.ForegroundColor = ConsoleColor.Gray;
++					}
++					else
++					{
++						fp1_ = true;
++						Console.ForegroundColor = ConsoleColor.Green;
++						Console.WriteLine("公屏宣传速度设置为：" + Delay1 + " 秒每条");
++						Console.ForegroundColor = ConsoleColor.Gray;
++						
++						if (num5)
++						{
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("公屏宣传语前缀随机字符长度为:" + rcl2);
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						else
++						{
++							Console.ForegroundColor = ConsoleColor.Red;
++							Console.WriteLine("公屏宣传语前缀字符长度不能设置成非整数的字符");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						if (num6)
++						{
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("公屏宣传语后缀随机字符长度为:" + rcl3);
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						else
++						{
++							Console.ForegroundColor = ConsoleColor.Red;
++							Console.WriteLine("公屏宣传语后缀字符长度不能设置成非整数的字符");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						
++						
++						if (System.IO.File.ReadAllLines(Settings.Config.AppVar.ExpandVars(Config.File4)).Length == 0)
++						{
++							Console.ForegroundColor = ConsoleColor.Red;
++							Console.WriteLine("请在4.公屏宣传语.txt文件里设置公屏宣传语。(一行一句)");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						else
++						{
++							
++							try
++							{
++								string path = Settings.Config.AppVar.ExpandVars(Config.File4);
++								if (System.IO.File.Exists(path))
++								{
++									string[] lines = System.IO.File.ReadAllLines(path, Encoding.UTF8);
++									for (int i = 0; i < lines.Length; i++)
++									{
++										lines[i] = ToBoldMathDigits(lines[i]);
++									}
++									System.IO.File.WriteAllText(
++										path,
++										string.Join("\n", lines),
++										Encoding.UTF8
++									);
++
++									Console.ForegroundColor = ConsoleColor.Green;
++									Console.WriteLine("已成功将4.公屏宣传语.txt 中的数字转换为粗体数学数字");
++									Console.ForegroundColor = ConsoleColor.Gray;
++								}
++							}
++							catch (Exception ex)
++							{
++								Console.ForegroundColor = ConsoleColor.Red;
++								Console.WriteLine("转换公屏宣传语数字失败：" + ex.Message);
++								Console.ForegroundColor = ConsoleColor.Gray;
++							}
++							
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("成功设置公屏宣传语");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						
++						
++						if (System.IO.File.ReadAllLines(Settings.Config.AppVar.ExpandVars(Config.File5)).Length == 0)
++						{
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("公屏黑名单为空");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						else
++						{
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("成功加载公屏黑名单");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						
++					}
++                }
++                else
++                {
++                    Console.ForegroundColor = ConsoleColor.Red;
++                    Console.WriteLine("公屏宣传速度不能设置成非数字的字符");
++                    Console.ForegroundColor = ConsoleColor.Gray;
++                }
++				
++				
++				if(array[28] == "0" || array[28] == "1")
++				{
++					if(array[28] == "1")
++					{
++						Console.ForegroundColor = ConsoleColor.Green;
++						Console.WriteLine("珍珠机器人已开启,需要消耗较高性能用来处理地形");
++						Console.ForegroundColor = ConsoleColor.Gray;
++						fp2_ = true;
++                        Settings.Config.Main.Advanced.TerrainAndMovements = true;
++						
++						if (System.IO.File.Exists(filename2))
++						{
++							if(System.IO.File.ReadAllText(filename2).Length == 0)
++							{
++								Console.ForegroundColor = ConsoleColor.Red;
++								Console.WriteLine("请在'6.珍珠点管理员.txt'文本里面添加管理员(一行一个)" );
++								Console.ForegroundColor = ConsoleColor.Gray;
++							}
++							else
++							{
++								Console.ForegroundColor = ConsoleColor.Green;
++								Console.WriteLine("成功加载‘6.珍珠点管理员.txt’");
++								Console.ForegroundColor = ConsoleColor.Gray;
++							}
++						}
++						else
++						{
++							System.IO.File.Create(filename2).Dispose();
++							Console.ForegroundColor = ConsoleColor.Red;
++							Console.WriteLine("'6.珍珠点管理员.txt'不存在，已自动创建,请在文本里面添加管理员(一行一个)" );
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						
++						if (System.IO.File.Exists(filename3))
++						{
++							if(System.IO.File.ReadAllText(filename3).Length == 0)
++							{
++								Console.ForegroundColor = ConsoleColor.Red;
++								Console.WriteLine("请在'8.珍珠点用户.txt'文本里面添加珍珠点用户(一行一个)" );
++								Console.ForegroundColor = ConsoleColor.Gray;
++							}
++							else
++							{
++								Console.ForegroundColor = ConsoleColor.Green;
++								Console.WriteLine("成功加载‘8.珍珠点用户.txt’");
++								Console.ForegroundColor = ConsoleColor.Gray;
++							}
++						}
++						else
++						{
++							System.IO.File.Create(filename3).Dispose();
++							Console.ForegroundColor = ConsoleColor.Red;
++							Console.WriteLine("'8.珍珠点用户.txt'不存在，已自动创建,请在文本里面添加管理员(一行一个)" );
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						
++						if (!System.IO.File.Exists(filename) || System.IO.File.ReadAllText(filename).Length == 0)
++						{
++							
++							var initDict5 = new Dictionary<string, string>();
++							string initJson = JsonSerializer.Serialize(initDict5, JsonOptions);
++							System.IO.File.WriteAllText(filename, initJson);
++							
++							Console.ForegroundColor = ConsoleColor.Red;
++							Console.WriteLine("'7.珍珠点.json'不存在，已自动创建" );
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++						else
++						{
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("成功加载‘7.珍珠点.json’");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++					}
++					else
++					{
++						fp2_ = false;
++                        Settings.Config.Main.Advanced.TerrainAndMovements = false;
++						Console.ForegroundColor = ConsoleColor.Green;
++						Console.WriteLine("珍珠机器人已关闭");
++						Console.ForegroundColor = ConsoleColor.Gray;
++					}
++				}
++				else
++				{
++					fp2_ = false;
++                    Settings.Config.Main.Advanced.TerrainAndMovements = false;
++					Console.ForegroundColor = ConsoleColor.Red;
++					Console.WriteLine("珍珠机器人开关的值只能是0或1");
++					Console.ForegroundColor = ConsoleColor.Gray;
++				}
++
++            }
++            else
++            {
++                Console.ForegroundColor = ConsoleColor.Red;
++                Console.WriteLine("请在“1.用户文件.txt“里设置相关参数。" + array.Length);
++                Console.ForegroundColor = ConsoleColor.Gray;
++            }
++        }
++		
++    }
++	public static Configs Config = new Configs(); 
++	
++	
++	
++	
++	
++    public override void Update()
++    {
++            if (!serverLoginDone)
++        {
++			
++			botLocation = GetCurrentLocation(); 
++			if(botLocation.X == 0.50 && botLocation.Z == 0.50)
++			{
++				Console.ForegroundColor = ConsoleColor.Red;
++				Console.WriteLine("检测到首次进入登录服，开始尝试输入密码");
++				Console.ForegroundColor = ConsoleColor.Gray;	
++				SendText("/l " + usef[4]);
++				System.Threading.Thread.Sleep(2500); 
++				Console.ForegroundColor = ConsoleColor.Red;
++				Console.WriteLine("开始尝试进入主服务器");
++				Console.ForegroundColor = ConsoleColor.Gray;
++				PerformInternalCommand("execmulti changeslot 3 -> useitem"); 
++				serverLoginDone = true;	
++			}
++        }
++		
++		count2++;
++		if( count2 >= 1200 ) 
++		{
++            count2 = 0;
++			Console.ForegroundColor = ConsoleColor.Green;
++			Console.WriteLine("机器人正在检测服务器是否异常,请忽略");
++			Console.ForegroundColor = ConsoleColor.Gray;
++			SendText("/tell");
++		}
++
++		if(!qb)
++		{
++			
++			if(fp_ && serverLoginDone)
++			{
++				count++;
++				if (count >= Delay_)
++				{
++					onlinePlayers = GetOnlinePlayers(); 
++					
++					if (count_4 == 0)
++					{
++						rp = onlinePlayers[random.Next(0, onlinePlayers.Length)];
++					}
++					
++					fp = true;
++					if (rp.Length == 0)
++					{
++						fp = false;
++					}
++					
++					
++					foreach (string text2 in bannames)
++					{
++						if (rp == text2)
++						{
++							fp = false;
++						}
++					}
++					
++					if (fp)
++					{
++						
++						StringBuilder sb = new StringBuilder(Config.rcl);
++						StringBuilder sb1 = new StringBuilder(Config.rcl1);
++						for (int i = 0; i < Config.rcl; i++)
++						{
++							sb.Append(dic[random.Next(dic.Length)]);
++						}
++						dic2 = sb.ToString();
++						
++						for (int i = 0; i < Config.rcl1; i++)
++						{
++							sb1.Append(dic[random.Next(dic.Length)]);
++						}
++						dic3 = sb1.ToString();
++
++						
++						SendText("/tell " + rp + " " + dic2 + texts[count_4] + dic3);
++						count_4++;
++						if (count_4 == texts.Length)
++						{
++							count_4 = 0;
++						}
++
++						
++					}
++					count = 0;
++				}
++			}
++			
++			
++			if(fp1_ && serverLoginDone)
++			{
++				count1++;
++				if (count1 >= Delay_0)
++				{
++					fp1 = true;
++
++					
++					if (bannames1 != null && bannames1.Length > 0 )
++					{
++						if(!(bannames1.Length == 1 && bannames1[0] == ""))
++						{
++							var banSet = new HashSet<string>(bannames1);
++							fp1 = !onlinePlayers.Any(p => banSet.Contains(p)); 
++						}
++					}
++					
++					if (fp1)
++					{
++						
++						StringBuilder sb2 = new StringBuilder(Config.rcl2);
++						StringBuilder sb3 = new StringBuilder(Config.rcl3);
++						for (int i = 0; i < Config.rcl2; i++)
++						{
++							sb2.Append(dic[random.Next(dic.Length)]);
++						}
++						dic4 = sb2.ToString();
++						
++						for (int i = 0; i < Config.rcl3; i++)
++						{
++							sb3.Append(dic[random.Next(dic.Length)]);
++						}
++						dic5 = sb3.ToString();
++						
++						
++						SendText(dic4 + texts2[random.Next(0, texts2.Length)] + dic5);
++						
++					}
++					count1 = 0;
++				}
++			}
++		}
++    }
++	
++	
++	
++	
++	
++	
++	
++	public override void GetText(string text)
++	{
++		text = GetVerbatim(text);
++		
++		botLocation = GetCurrentLocation(); 
++		if(botLocation.X == 0.50 && botLocation.Z == 0.50) 
++		{
++			if(text == "无效指令,请输入/help查看帮助！")
++			{
++				if(qb)
++				{
++					Console.ForegroundColor = ConsoleColor.Green;
++					Console.WriteLine("正在排队");
++					Console.ForegroundColor = ConsoleColor.Gray;
++				}
++				else
++				{
++					SendText("/l " + usef[4]);
++					System.Threading.Thread.Sleep(1500);
++					PerformInternalCommand("execmulti changeslot 3 -> useitem"); 
++					System.Threading.Thread.Sleep(1500);
++					
++					onlinePlayers = GetOnlinePlayers(); 
++					if (onlinePlayers == null || onlinePlayers.Length <= 1) 
++					{
++						Console.ForegroundColor = ConsoleColor.Red;
++						Console.WriteLine("检测到服务器玩家数量较少，开始重启机器人");
++						Console.ForegroundColor = ConsoleColor.Gray;
++						System.Threading.Thread.Sleep(1500);
++						PerformInternalCommand("exit");
++					}
++					else
++					{
++						botLocation = GetCurrentLocation(); 
++						if(botLocation.X == 0.50 && botLocation.Z == 0.50) 
++						{
++							PerformInternalCommand("exit");
++						}
++						else
++						{
++							Console.ForegroundColor = ConsoleColor.Green;
++							Console.WriteLine("已经进入服务器");
++							Console.ForegroundColor = ConsoleColor.Gray;
++						}
++					}
++				}
++			}
++			else
++			{
++				if(text.Contains("Position in queue:"))
++				{
++					qb = true; 
++				}
++				else
++				{
++					if (errorKeywords.Any(text.Contains)) 
++					{
++						PerformInternalCommand("exit");
++					}
++					else
++					{
++						var matched = TK.Keys.FirstOrDefault(prefix => text.StartsWith(prefix)); 
++						if (matched != null)
++						{
++							string TK_Keyword = TK[matched];
++							int index = text.IndexOf(TK_Keyword);
++							SendText(text[index - 2].ToString());
++						}		
++					}
++				}
++			}
++		}
++		else 
++		{
++			qb = false;
++			
++			string sender = ""; 
++			string message = ""; 
++			
++			
++			Match privateMatch = PrivateChatRegex.Match(text);
++			
++			
++			if (privateMatch.Success)
++			{
++				sender = privateMatch.Groups[1].Value;  
++				
++				HashSet<string> KeySet = new HashSet<string>(File.ReadAllLines(filename2));
++				HashSet<string> KeySet2 = new HashSet<string>(File.ReadAllLines(filename3));
++				
++				if (KeySet.Contains(sender) || KeySet2.Contains(sender) )
++				{
++					message = privateMatch.Groups[2].Value.Trim(); 
++					
++					string[] parts = message.Split(' '); 
++					
++					
++					if(parts.Length == 3 && KeySet.Contains(sender))
++					{
++						if(parts[0] == "登录")
++						{
++							usef[1] = parts[1];
++							usef[4] = parts[2];
++							File.WriteAllLines("1.用户文件.txt", usef, Encoding.UTF8);
++							SendText("/tell " + sender + " 正在重启机器人并登录账号：" + parts[1]);
++							PerformInternalCommand("exit");
++						}
++					}
++					
++					if(fp2_)  
++					{
++						
++						if(parts.Length == 2 && KeySet.Contains(sender))
++						{
++							if(parts[0] == "添加珍珠点管理员") 
++							{
++								if(KeySet.Add(parts[1]))
++								{
++									File.WriteAllLines(filename2, KeySet);
++									SendText("/tell " + sender + " " + "添加成功");
++								}
++								else
++								{
++									SendText("/tell " + sender + " " + "管理员已存在");
++								}
++							}	
++							if(parts[0] == "删除珍珠点管理员") 
++							{
++								if(sender == parts[1])
++								{
++										SendText("/tell " + sender + " " + "不能删除自己！");
++								}
++								else
++								{
++									if(KeySet.Remove(parts[1]))
++									{
++										File.WriteAllLines(filename2, KeySet);
++										SendText("/tell " + sender + " " + "删除成功");
++									}
++									else
++									{
++										SendText("/tell " + sender + " " + "管理员不存在");
++									}
++								}
++							}
++							
++							if(parts[0] == "添加珍珠点用户") 
++							{
++								if(KeySet2.Add(parts[1]))
++								{
++									File.WriteAllLines(filename3, KeySet2);
++									SendText("/tell " + sender + " " + "添加成功");
++								}
++								else
++								{
++									SendText("/tell " + sender + " " + "珍珠点用户已存在");
++								}
++							}	
++							if(parts[0] == "删除珍珠点用户") 
++							{
++								if(KeySet2.Remove(parts[1]))
++								{
++									File.WriteAllLines(filename3, KeySet2);
++									SendText("/tell " + sender + " " + "删除成功");
++								}
++								else
++								{
++									SendText("/tell " + sender + " " + "珍珠点用户不存在");
++								}
++							}
++							
++							if(parts[0] == "删除珍珠点")
++							{
++								
++								string jsonString = File.ReadAllText(filename);
++								Dictionary<string, string> myDictionary = JsonSerializer.Deserialize<Dictionary<string, string>>(jsonString, JsonOptions); 
++								if(myDictionary.Count != 0)
++								{
++									if (myDictionary.Remove(parts[1]))
++									{
++										string jsonString2 = JsonSerializer.Serialize(myDictionary, JsonOptions);
++										File.WriteAllText(filename, jsonString2);
++										SendText("/tell " + sender + " " + "成功删除珍珠点：" + parts[1] );
++									}
++									else
++									{
++										SendText("/tell " + sender + " " + "珍珠点'" + parts[1] + "'不存在");
++									}
++								}
++								else
++								{
++									SendText("/tell " + sender + " " + "珠点列表为空,输入:珍珠点名字 x y z创建珍珠点(xyz是拉杆的坐标且只能是整数:4.001=>5)");
++								}
++							}
++						}
++						
++						
++						
++						if(parts.Length == 4 && KeySet.Contains(sender))
++						{
++							if(parts[0] != "获取珍珠点列表" && parts[0] != "获取珍珠点管理员名单")
++							{
++								if(PrivateChatRegex2.IsMatch(parts[1]) && PrivateChatRegex2.IsMatch(parts[2]) && PrivateChatRegex2.IsMatch(parts[3]))
++								{
++									
++									string jsonString = File.ReadAllText(filename);
++
++									Dictionary<string, string> myDictionary = JsonSerializer.Deserialize<Dictionary<string, string>>(jsonString, JsonOptions); 
++									
++									string parts2 = string.Join(" ", parts[1], parts[2], parts[3]); 
++									if (myDictionary.ContainsKey(parts[0]))
++									{
++										SendText("/tell " + sender + " " + "成功覆盖已有珍珠点:" + parts[0]);
++									}
++									else
++									{
++										SendText("/tell " + sender + " " + "成功创建新珍珠点:" + parts[0]);
++									}
++									myDictionary[parts[0]] = parts2; 
++
++									string jsonString2 = JsonSerializer.Serialize(myDictionary, JsonOptions);
++
++									File.WriteAllText(filename, jsonString2);
++								}
++								else
++								{
++									SendText("/tell " + sender + " " + "xyz只能是向上取整的整数，比如4.0001=5");
++								}
++							}
++							else
++							{
++								SendText("/tell " + sender + " " + "珍珠点名字不能是‘获取珍珠点列表’和‘获取珍珠点管理员名单’");
++							}
++						}
++						
++						
++						if(parts.Length == 1)
++						{
++							
++							string jsonString3 = File.ReadAllText(filename);
++
++							Dictionary<string, string> myDictionary = JsonSerializer.Deserialize<Dictionary<string, string>>(jsonString3, JsonOptions); 
++							
++							
++							if(parts[0] != "获取珍珠点列表" && parts[0] != "获取珍珠点管理员名单" &&  parts[0] != "获取珍珠点用户名单")
++							{
++								if(myDictionary.Count != 0)
++								{
++									
++									if (myDictionary.TryGetValue(parts[0], out string? values))
++									{
++										
++										string[] parts3 = values.Split(' ');
++										if (int.TryParse(parts3[0], out int x) && int.TryParse(parts3[1], out int y) && int.TryParse(parts3[2], out int z)) 
++										{
++											Location targetLocation = new Location(x, 0, z);
++											botLocation = GetCurrentLocation();
++											Location botLocation2 = new Location(Math.Ceiling(botLocation.X),0,Math.Ceiling(botLocation.Z));
++											
++											
++											double distance = botLocation2.Distance(targetLocation);
++											string values2 = string.Join(" ","useitem", values); 
++											
++											
++											if(distance <= 5)
++											{
++												if(y-1 <= botLocation.Y)
++												{
++													
++													SendText("/tell " + sender + " " + "已找到珍珠点:'" + parts[0] + "',开始传送");
++													
++													
++													PerformInternalCommand(values2);
++													System.Threading.Thread.Sleep(count_5);
++													PerformInternalCommand(values2);
++													
++												}
++												else
++												{
++													SendText("/tell " + sender + " 珍珠点:'" + parts[0] + "'拉杆的坐标不能高于机器人");
++													
++													
++													PerformInternalCommand(values2);
++													System.Threading.Thread.Sleep(count_5);
++													PerformInternalCommand(values2);
++												}
++											}
++											else
++											{
++												SendText("/tell " + sender + " 珍珠点:'" + parts[0] + "'拉杆的坐标距离机器人不能超过5");
++												
++												
++												PerformInternalCommand(values2);
++												System.Threading.Thread.Sleep(count_5);
++												PerformInternalCommand(values2);
++											}
++										}
++										else
++										{
++											SendText("/tell " + sender + " ‘" + parts[0] +"’的坐标有误，请修改");
++										}
++									}
++									else
++									{
++										SendText("/tell " + sender + " " + "未找到珍珠点'"+ parts[0] +"',输入:珍珠点名字 x y z创建珍珠点(xyz是拉杆的坐标且只能是整数:4.001=>5)");
++									}
++								}
++								else
++								{
++									SendText("/tell " + sender + " " + "珍珠点列表为空,输入:珍珠点名字 x y z创建珍珠点(xyz是拉杆的坐标且只能是整数:4.001=>5)");
++								}
++							}
++							else
++							{
++								if(parts[0] == "获取珍珠点列表" && KeySet.Contains(sender))
++								{
++									if(myDictionary.Count == 0)
++									{
++										SendText("/tell " + sender + " " + "珍珠点列表为空,输入:珍珠点名字 x y z创建珍珠点(xyz是拉杆的坐标且只能是整数:4.001=>5)");
++									}
++									else
++									{
++										SendText("/tell " + sender + " " + "珍珠点列表:"+ string.Join(", ", myDictionary.Keys));
++									}
++								}
++								
++								if(parts[0] == "获取珍珠点管理员名单" && KeySet.Contains(sender))
++								{
++									SendText("/tell " + sender + " " + "珍珠点管理员："+ string.Join(", ", KeySet));
++								}
++								
++								if(parts[0] == "获取珍珠点用户名单" && KeySet.Contains(sender))
++								{
++									SendText("/tell " + sender + " " + "珍珠点用户："+ string.Join(", ", KeySet2));
++								}
++							}
++						}
++					}
++					else
++					{
++						SendText("/tell " + sender + " " + "珍珠机器人已关闭，请联系机器人持有者开启");
++					}
++				}
++			}
++			else 
++			{
++				if(text == "指令执行错误 请填写必填参数 <%command_name%> <%command_name%> !")
++				{
++					Console.ForegroundColor = ConsoleColor.Green;
++					Console.WriteLine("检测成功，服务器正常");
++					Console.ForegroundColor = ConsoleColor.Gray;
++				}
++				else
++				{
++					if(text == "无效指令,请输入/help查看帮助！")   
++					{
++						Console.ForegroundColor = ConsoleColor.Red;
++						Console.WriteLine("检测到服务器异常，开始重启机器人");
++						Console.ForegroundColor = ConsoleColor.Gray;
++						System.Threading.Thread.Sleep(1500);
++						PerformInternalCommand("exit");
++					}
++					else
++					{
++						
++						if (errorKeywords.Any(text.Contains)) 
++						{
++							PerformInternalCommand("exit");
++						}
++					}
++				}
++			}
++		}
++	}
++	
++    public override bool OnDisconnect(DisconnectReason reason, string message)
++    {
++        serverLoginDone = false;
++        return false;
++    }
++}
++}
+diff --git a/MinecraftClient/Mapping/Movement.cs b/MinecraftClient/Mapping/Movement.cs
+index 0e972e09..983e4e95 100644
+--- a/MinecraftClient/Mapping/Movement.cs
++++ b/MinecraftClient/Mapping/Movement.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Generic;
+ using System.Threading;
+ using System.Threading.Tasks;
+@@ -185,9 +185,14 @@ namespace MinecraftClient.Mapping
+             if (minOffset > maxOffset)
+                 throw new ArgumentException("minOffset must be lower or equal to maxOffset", nameof(minOffset));
+ 
+-            // Round start coordinates for easier calculation
+-            Location startLower = start.ToFloor();
+-            Location goalLower = goal.ToFloor();
++            // Round start coordinates for easier calculation.
++            // The physics engine can leave feet at a fraction of a block (bottom slab,
++            // carpet, soul sand, ...). A* nodes are integer feet positions, so a player
++            // standing on the block at floor(Y) must start at floor(Y) + 1; otherwise
++            // the search starts inside the supporting block and thinks the player is
++            // falling/standing on air (the spawn ruin half-slab desync).
++            Location startLower = AdjustFeetForPartialBlock(world, start, start.ToFloor());
++            Location goalLower = AdjustFeetForPartialBlock(world, goal, goal.ToFloor());
+ 
+             // We always use distance squared so our limits must also be squared.
+             minOffset *= minOffset;
+@@ -254,6 +259,16 @@ namespace MinecraftClient.Mapping
+             return null;
+         }
+ 
++        private static Location AdjustFeetForPartialBlock(World world, Location original, Location floored)
++        {
++            if (Math.Abs(original.Y - floored.Y) > 0.001
++                && world.GetBlock(floored).Type.IsSolid())
++            {
++                return new Location(floored.X, floored.Y + 1.0, floored.Z);
++            }
++            return floored;
++        }
++
+         /// <summary>
+         /// Helper function for CalculatePath(). Backtrack from goal to start to reconstruct a step-by-step path.
+         /// </summary>
+@@ -713,4 +728,4 @@ namespace MinecraftClient.Mapping
+             return true;
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/MinecraftClient/McClient.cs b/MinecraftClient/McClient.cs
+index 971449f2..acfcbf0a 100644
+--- a/MinecraftClient/McClient.cs
++++ b/MinecraftClient/McClient.cs
+@@ -1,3 +1,6 @@
++// Modified by G_ues on 2026-11-11
++// Originally part of Minecraft Console Client (MCCTeam), CDDL-1.0
++// This file (modifications) is licensed under CDDL-1.0
+ using System;
+ using System.Collections.Generic;
+ using System.Linq;
+@@ -610,6 +613,7 @@ namespace MinecraftClient
+             if (Config.ChatBot.HangmanGame.Enabled) { BotLoad(new HangmanGame()); }
+             if (Config.ChatBot.Mailer.Enabled) { BotLoad(new Mailer()); }
+             if (Config.ChatBot.Map.Enabled) { BotLoad(new Map()); }
++			if (Config.ChatBot.G_ues的机器人.Enabled) { BotLoad(new G_ues的机器人()); }
+             if (Config.ChatBot.PlayerListLogger.Enabled) { BotLoad(new PlayerListLogger()); }
+             if (Config.ChatBot.RemoteControl.Enabled) { BotLoad(new RemoteControl()); }
+             if (Config.ChatBot.ReplayCapture.Enabled) { BotLoad(new ReplayCapture()); }
+@@ -618,6 +622,7 @@ namespace MinecraftClient
+             if (Config.ChatBot.ItemsCollector.Enabled) { BotLoad(new ItemsCollector()); }
+             if (Config.ChatBot.DiscordRpc.Enabled) { BotLoad(new DiscordRpc()); }
+             if (Config.ChatBot.McpServer.Enabled) { BotLoad(new McpServer()); }
++            if (Config.ChatBot.Ai2b2t.Enabled) { BotLoad(new Ai2b2t()); }
+             if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MCC_FILE_INPUT")))
+                 BotLoad(new FileInputBot());
+         }
+@@ -1794,6 +1799,12 @@ namespace MinecraftClient
+                 }
+                 else
+                 {
++                    // Never ask A* to plan through terrain that has not been sent
++                    // yet: unloaded chunks read as air and the bot will walk off
++                    // roofs/into the void. Callers must move in loaded legs and
++                    // recompute the path as chunks arrive.
++                    if (!Movement.CheckChunkLoading(world, location, goal))
++                        return false;
+                     pathTarget = null;
+                     path = Movement.CalculatePath(world, location, goal, allowUnsafe, maxOffset, minOffset, timeout ?? TimeSpan.FromSeconds(5));
+                     return path is not null;
+@@ -3096,6 +3107,20 @@ namespace MinecraftClient
+         /// <summary>
+         /// Attempt to dig a block at the specified location
+         /// </summary>
++        /// <summary>
++        /// Swap the currently held hotbar item with the offhand item (vanilla F key,
++        /// PlayerAction SWAP_ITEM_WITH_OFFHAND). Used by AutoTotem to keep a totem
++        /// in the offhand without occupying the main hand.
++        /// </summary>
++        public bool SwapHands()
++        {
++            if (!GetInventoryEnabled())
++                return false;
++            if (InvokeRequired)
++                return InvokeOnMainThread(SwapHands);
++            return handler.SendPlayerDigging(6, new Location(0, 0, 0), Direction.Down, sequenceId++);
++        }
++
+         /// <param name="location">Location of block to dig</param>
+         /// <param name="swingArms">Also perform the "arm swing" animation</param>
+         /// <param name="lookAtBlock">Also look at the block before digging</param>
+@@ -3611,7 +3636,8 @@ namespace MinecraftClient
+         {
+             double dx = target.X - location.X;
+             double dz = target.Z - location.Z;
+-            double dy = target.Y - location.Y;
++            double targetFeetY = GetTargetFeetY(target);
++            double dy = targetFeetY - location.Y;
+             double distSqr = dx * dx + dz * dz;
+ 
+             if (distSqr < 0.01) return; // Close enough horizontally
+@@ -3624,8 +3650,11 @@ namespace MinecraftClient
+ 
+             physicsInput.Forward = true;
+ 
+-            // Jump if target is above and we're on ground
+-            if (dy > 0.5 && playerPhysics.OnGround)
++            // Jump only when the target's real standing surface is above the
++            // current feet. A* targets are integer block positions, but physics
++            // feet can be on a half-slab; using target.Y directly made the bot
++            // jump on every slab (server-side corrections/falls).
++            if (dy > 0.05 && playerPhysics.OnGround)
+                 physicsInput.Jump = true;
+ 
+             // Map MovementSpeed setting: 1=sneak, 2-4=walk, 5=sprint
+@@ -3635,6 +3664,30 @@ namespace MinecraftClient
+                 physicsInput.Sneak = true;
+         }
+ 
++        /// <summary>
++        /// Return the actual standing Y for an A* target, using block collision
++        /// shapes. For a bottom slab the node is at block Y+1 but the real feet
++        /// height is block Y+0.5; for a full block it is block Y+1.
++        /// </summary>
++        private double GetTargetFeetY(Location target)
++        {
++            int bx = (int)Math.Floor(target.X);
++            int bz = (int)Math.Floor(target.Z);
++            int floorY = (int)Math.Floor(target.Y);
++            Location atFloor = new(bx, floorY, bz);
++            int supportY = Math.Abs(target.Y - floorY) > 0.001 && world.GetBlock(atFloor).Type.IsSolid()
++                ? floorY
++                : floorY - 1;
++            Block support = world.GetBlock(new Location(bx, supportY, bz));
++            double top = 0.0;
++            foreach (Aabb shape in BlockShapes.GetShapes(support))
++            {
++                if (shape.MaxY > top)
++                    top = shape.MaxY;
++            }
++            return top > 0.0 ? supportY + top : target.Y;
++        }
++
+         /// <summary>
+         /// Check if the client is currently processing a Movement.
+         /// </summary>
+@@ -4167,6 +4220,17 @@ namespace MinecraftClient
+             DispatchBotEvent(bot => bot.OnKilled(entities[killerEntityId], chatMessage));
+         }
+ 
++        /// <summary>
++        /// Called when the server sends a damage event. Only events targeting the
++        /// local player are forwarded to bots (source ids identify the attacker).
++        /// </summary>
++        public void OnDamageEvent(int entityId, int sourceTypeId, int sourceCauseId, int sourceDirectId, Location? sourcePosition)
++        {
++            if (entityId != playerEntityID)
++                return;
++            DispatchBotEvent(bot => bot.OnPlayerDamage(sourceTypeId, sourceCauseId, sourceDirectId, sourcePosition));
++        }
++
+         /// <summary>
+         /// Called when a plugin channel message was sent from the server.
+         /// </summary>
+diff --git a/MinecraftClient/Mcp/IMccMcpCapabilities.cs b/MinecraftClient/Mcp/IMccMcpCapabilities.cs
+index 055fb561..9bcf0fc4 100644
+--- a/MinecraftClient/Mcp/IMccMcpCapabilities.cs
++++ b/MinecraftClient/Mcp/IMccMcpCapabilities.cs
+@@ -28,6 +28,7 @@ public interface IMccMcpCapabilities
+     MccMcpResult PlayAnimation(string hand);
+     MccMcpResult ToggleSneak(bool enabled);
+     MccMcpResult ToggleSprint(bool enabled);
++    MccMcpResult SwapOffhand();
+     MccMcpResult UseItemOnHand();
+     MccMcpResult ChangeHotbarSlot(int slot);
+     MccMcpResult SelectHotbarItem(string itemType, bool preferLowestSlot);
+diff --git a/MinecraftClient/Mcp/MccMcpCapabilities.cs b/MinecraftClient/Mcp/MccMcpCapabilities.cs
+index a0fd4310..e65c3ab0 100644
+--- a/MinecraftClient/Mcp/MccMcpCapabilities.cs
++++ b/MinecraftClient/Mcp/MccMcpCapabilities.cs
+@@ -29,7 +29,10 @@ public sealed class MccMcpCapabilities : IMccMcpCapabilities
+     private const int MaxPathQueryTimeoutMs = 15000;
+     private const int DefaultArrivalWaitMs = 3500;
+     private const int MinArrivalWaitMs = 250;
+-    private const int MaxArrivalWaitMs = 15000;
++    // A 24-block leg on a laggy anarchy server can take 20-40s; 15s made
++    // mcc_move_to report arrived=false while the bot was still walking, and
++    // callers then re-pathed/reset it. Allow a full leg to finish.
++    private const int MaxArrivalWaitMs = 60000;
+     private const double DefaultArrivalTolerance = 1.5;
+     private const int ArrivalPollIntervalMs = 125;
+     private const int MaxBlockVerifyWaitMs = 12000;
+@@ -801,6 +804,17 @@ public sealed class MccMcpCapabilities : IMccMcpCapabilities
+             : MccMcpResult.Fail("action_failed", data: resultData);
+     }
+ 
++    public MccMcpResult SwapOffhand()
++    {
++        if (!IsCategoryEnabled(t => t.Inventory))
++            return MccMcpResult.Fail("capability_disabled");
++        McClient? client = GetClient();
++        if (client is null)
++            return NotConnected();
++        bool ok = client.SwapHands();
++        return ok ? MccMcpResult.Ok(new { success = true }) : MccMcpResult.Fail("action_failed");
++    }
++
+     public MccMcpResult UseItemOnHand()
+     {
+         if (!IsCategoryEnabled(t => t.Movement))
+@@ -1304,6 +1318,19 @@ public sealed class MccMcpCapabilities : IMccMcpCapabilities
+         Location goal = new(x, y, z);
+         Location startLocation = client.InvokeOnMainThread(client.GetCurrentLocation);
+         TimeSpan? timeout = timeoutMs > 0 ? TimeSpan.FromMilliseconds(timeoutMs) : null;
++        if (!allowDirectTeleport)
++        {
++            bool chunksLoaded = client.InvokeOnMainThread(() => Movement.CheckChunkLoading(client.GetWorld(), startLocation, goal));
++            if (!chunksLoaded)
++            {
++                return MccMcpResult.Fail("chunk_not_loaded", data: new
++                {
++                    start = ToCoordinate(startLocation),
++                    target = ToCoordinate(goal),
++                    hint = "Move in shorter legs (about 32 blocks) and wait for chunks to load; never path through unloaded terrain."
++                });
++            }
++        }
+         bool pathFound = client.InvokeOnMainThread(() => client.MoveTo(goal, allowUnsafe, allowDirectTeleport, maxOffset, minOffset, timeout));
+ 
+         int verifyWaitMs = GetArrivalWaitMs(timeoutMs);
+diff --git a/MinecraftClient/Mcp/MccMcpToolSet.cs b/MinecraftClient/Mcp/MccMcpToolSet.cs
+index 84305e34..6f7eeeaa 100644
+--- a/MinecraftClient/Mcp/MccMcpToolSet.cs
++++ b/MinecraftClient/Mcp/MccMcpToolSet.cs
+@@ -177,6 +177,12 @@ public sealed class MccMcpToolSet
+         return capabilities.ToggleSprint(enabled);
+     }
+ 
++    [McpServerTool(Name = "mcc_swap_offhand"), Description("Swap the currently held hotbar item with the offhand item (vanilla F key).")]
++    public object SwapOffhand()
++    {
++        return capabilities.SwapOffhand();
++    }
++
+     [McpServerTool(Name = "mcc_change_hotbar_slot"), Description("Change active hotbar slot (1-9).")]
+     public object ChangeHotbarSlot(int slot)
+     {
+diff --git a/MinecraftClient/Protocol/Handlers/Protocol18.cs b/MinecraftClient/Protocol/Handlers/Protocol18.cs
+index e0508513..848128ec 100644
+--- a/MinecraftClient/Protocol/Handlers/Protocol18.cs
++++ b/MinecraftClient/Protocol/Handlers/Protocol18.cs
+@@ -100,6 +100,11 @@ namespace MinecraftClient.Protocol.Handlers
+         private double lastSentX, lastSentY, lastSentZ;
+         private float lastSentYaw, lastSentPitch;
+         private bool lastSentOnGround;
++        private bool lastActualOnGround;
++        // Meteor-style AntiHunger: spoof the onGround flag so the server does not
++        // add movement/sprint exhaustion. On by default; MCC_NO_HUNGER=0 disables.
++        private static readonly bool NoHungerEnabled = !string.Equals(
++            Environment.GetEnvironmentVariable("MCC_NO_HUNGER"), "0", StringComparison.OrdinalIgnoreCase);
+         private bool lastSentHorizontalCollision;
+         private int positionReminder;
+         private long chunkBatchStartTime;
+@@ -1395,7 +1400,7 @@ namespace MinecraftClient.Protocol.Handlers
+                         var sourceCauseId = dataTypes.ReadNextVarInt(packetData);
+                         var sourceDirectId = dataTypes.ReadNextVarInt(packetData);
+ 
+-                        Location? sourcePosition;
++                        Location? sourcePosition = null;
+                         if (dataTypes.ReadNextBool(packetData))
+                         {
+                             sourcePosition = new Location()
+@@ -1406,7 +1411,7 @@ namespace MinecraftClient.Protocol.Handlers
+                             };
+                         }
+ 
+-                        // Maybe write a function to use this data ? But seems not too useful
++                        handler.OnDamageEvent(entityId, sourceTypeId, sourceCauseId, sourceDirectId, sourcePosition);
+                     }
+ 
+                     break;
+@@ -5312,6 +5317,9 @@ namespace MinecraftClient.Protocol.Handlers
+         {
+             try
+             {
++                // AntiHunger: do not tell the server we started sprinting.
++                if (NoHungerEnabled && ActionID == 3) // StartSprinting
++                    return true;
+                 List<byte> fields = new();
+                 fields.AddRange(DataTypes.GetVarInt(PlayerEntityID));
+                 fields.AddRange(DataTypes.GetVarInt(ActionID));
+@@ -5499,6 +5507,15 @@ namespace MinecraftClient.Protocol.Handlers
+                 {
+                     PacketTypesOut packetType;
+                     byte[] payload;
++                    if (NoHungerEnabled)
++                    {
++                        bool actualOnGround = onGround;
++                        // Allow the first on-ground packet after a fall/landing so the
++                        // server can reset fall distance, then keep spoofing false.
++                        if (onGround && lastActualOnGround)
++                            onGround = false;
++                        lastActualOnGround = actualOnGround;
++                    }
+                     byte flags = (byte)(onGround ? 1 : 0);
+                     bool positionChanged;
+ 
+diff --git a/MinecraftClient/Protocol/IMinecraftComHandler.cs b/MinecraftClient/Protocol/IMinecraftComHandler.cs
+index 856f222a..87e96a7c 100644
+--- a/MinecraftClient/Protocol/IMinecraftComHandler.cs
++++ b/MinecraftClient/Protocol/IMinecraftComHandler.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Generic;
+ using MinecraftClient.Dialogs;
+ using MinecraftClient.Inventory;
+@@ -201,6 +201,11 @@ namespace MinecraftClient.Protocol
+         /// <param name="chatMessage">message sent in chat when player is killed</param>
+         void OnPlayerKilled(int killerEntityId, string chatMessage);
+ 
++        /// <summary>
++        /// Called when the server sends a damage event (attacker ids + optional source position).
++        /// </summary>
++        void OnDamageEvent(int entityId, int sourceTypeId, int sourceCauseId, int sourceDirectId, Location? sourcePosition);
++
+         /// <summary>
+         /// Called when the server sets the new location for the player
+         /// </summary>
+diff --git a/MinecraftClient/Resources/ConfigComments/ConfigComments.resx b/MinecraftClient/Resources/ConfigComments/ConfigComments.resx
+index f109fd03..d4f229f8 100644
+--- a/MinecraftClient/Resources/ConfigComments/ConfigComments.resx
++++ b/MinecraftClient/Resources/ConfigComments/ConfigComments.resx
+@@ -1088,4 +1088,37 @@ Note: This does NOT require a Bot Token, only an Application ID. Discord must be
+   <data name="ChatBot.McpServer.Capabilities.EntityWorld" xml:space="preserve">
+     <value>Allow entity and world inspection tools.</value>
+   </data>
++  <data name="ChatBot.Ai2b2t" xml:space="preserve">
++    <value>2b2t.xin login / register / quiz / queue / join helper bot.</value>
++  </data>
++  <data name="ChatBot.Ai2b2t.Enabled" xml:space="preserve">
++    <value>Enable the Ai2b2t helper bot.</value>
++  </data>
++  <data name="ChatBot.Ai2b2t.StateFile" xml:space="preserve">
++    <value>Absolute path of the per-account JSON state file.</value>
++  </data>
++  <data name="ChatBot.Ai2b2t.Account" xml:space="preserve">
++    <value>Display account name written to the state file. Defaults to the configured login.</value>
++  </data>
++  <data name="ChatBot.Ai2b2t.Password" xml:space="preserve">
++    <value>Account password used for /l and /reg. Never written to the state file or logs.</value>
++  </data>
++  <data name="ChatBot.Ai2b2t.AutoLogin" xml:space="preserve">
++    <value>Send /l &lt;password&gt; when the server shows a login prompt.</value>
++  </data>
++  <data name="ChatBot.Ai2b2t.AutoRegister" xml:space="preserve">
++    <value>Send /reg &lt;password&gt; &lt;password&gt; when the server shows a registration prompt.</value>
++  </data>
++  <data name="ChatBot.Ai2b2t.AutoQuiz" xml:space="preserve">
++    <value>Answer 2b2t.xin queue quiz questions.</value>
++  </data>
++  <data name="ChatBot.Ai2b2t.AutoEnter" xml:space="preserve">
++    <value>Use the join item / join GUI after login.</value>
++  </data>
++  <data name="ChatBot.Ai2b2t.AutoCheckin" xml:space="preserve">
++    <value>Send /qiandao once after entering the main server.</value>
++  </data>
++  <data name="ChatBot.Ai2b2t.Debug" xml:space="preserve">
++    <value>Log verbose Ai2b2t diagnostics.</value>
++  </data>
+ </root>
+diff --git a/MinecraftClient/Resources/Translations/Translations.Designer.cs b/MinecraftClient/Resources/Translations/Translations.Designer.cs
+index 4568ebd9..e2191ac9 100644
+--- a/MinecraftClient/Resources/Translations/Translations.Designer.cs
++++ b/MinecraftClient/Resources/Translations/Translations.Designer.cs
+@@ -8300,5 +8300,61 @@ namespace MinecraftClient {
+             get { return ResourceManager.GetString("protocol.chat.raw_message", resourceCulture); }
+         }
+ 
++        internal static string bot_ai2b2t_loaded {
++            get { return ResourceManager.GetString("bot_ai2b2t_loaded", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_state_write_failed {
++            get { return ResourceManager.GetString("bot_ai2b2t_state_write_failed", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_auth_sent {
++            get { return ResourceManager.GetString("bot_ai2b2t_auth_sent", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_login_success {
++            get { return ResourceManager.GetString("bot_ai2b2t_login_success", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_quiz_answer {
++            get { return ResourceManager.GetString("bot_ai2b2t_quiz_answer", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_join_use {
++            get { return ResourceManager.GetString("bot_ai2b2t_join_use", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_container_click {
++            get { return ResourceManager.GetString("bot_ai2b2t_container_click", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_queue {
++            get { return ResourceManager.GetString("bot_ai2b2t_queue", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_main {
++            get { return ResourceManager.GetString("bot_ai2b2t_main", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_bot_check {
++            get { return ResourceManager.GetString("bot_ai2b2t_bot_check", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_error {
++            get { return ResourceManager.GetString("bot_ai2b2t_error", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_disconnected {
++            get { return ResourceManager.GetString("bot_ai2b2t_disconnected", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_checkin_sent {
++            get { return ResourceManager.GetString("bot_ai2b2t_checkin_sent", resourceCulture); }
++        }
++
++        internal static string bot_ai2b2t_debug {
++            get { return ResourceManager.GetString("bot_ai2b2t_debug", resourceCulture); }
++        }
++
+     }
+ }
+diff --git a/MinecraftClient/Resources/Translations/Translations.resx b/MinecraftClient/Resources/Translations/Translations.resx
+index 117e5806..f5857400 100644
+--- a/MinecraftClient/Resources/Translations/Translations.resx
++++ b/MinecraftClient/Resources/Translations/Translations.resx
+@@ -3130,4 +3130,46 @@ see item details.</value>
+   <data name="protocol.chat.raw_message" xml:space="preserve">
+     <value>Raw server chat message: {0}</value>
+   </data>
++  <data name="bot_ai2b2t_loaded" xml:space="preserve">
++    <value>Ai2b2t bot loaded (account: {0}, state file: {1}).</value>
++  </data>
++  <data name="bot_ai2b2t_state_write_failed" xml:space="preserve">
++    <value>Ai2b2t: failed to write state file {0}: {1}</value>
++  </data>
++  <data name="bot_ai2b2t_auth_sent" xml:space="preserve">
++    <value>Ai2b2t: sent {0} command.</value>
++  </data>
++  <data name="bot_ai2b2t_login_success" xml:space="preserve">
++    <value>Ai2b2t: login succeeded.</value>
++  </data>
++  <data name="bot_ai2b2t_quiz_answer" xml:space="preserve">
++    <value>Ai2b2t: answered quiz {0} ({1}).</value>
++  </data>
++  <data name="bot_ai2b2t_join_use" xml:space="preserve">
++    <value>Ai2b2t: using join item in hotbar slot {0}.</value>
++  </data>
++  <data name="bot_ai2b2t_container_click" xml:space="preserve">
++    <value>Ai2b2t: clicked join item in container {0} slot {1}.</value>
++  </data>
++  <data name="bot_ai2b2t_queue" xml:space="preserve">
++    <value>Ai2b2t: queue position {0}.</value>
++  </data>
++  <data name="bot_ai2b2t_main" xml:space="preserve">
++    <value>Ai2b2t: entered the main server.</value>
++  </data>
++  <data name="bot_ai2b2t_bot_check" xml:space="preserve">
++    <value>Ai2b2t: server bot check detected: {0}</value>
++  </data>
++  <data name="bot_ai2b2t_error" xml:space="preserve">
++    <value>Ai2b2t: {0}</value>
++  </data>
++  <data name="bot_ai2b2t_disconnected" xml:space="preserve">
++    <value>Ai2b2t: disconnected ({0}): {1}</value>
++  </data>
++  <data name="bot_ai2b2t_checkin_sent" xml:space="preserve">
++    <value>Ai2b2t: sent /qiandao.</value>
++  </data>
++  <data name="bot_ai2b2t_debug" xml:space="preserve">
++    <value>Ai2b2t debug: {0}</value>
++  </data>
+ </root>
+diff --git a/MinecraftClient/Scripting/ChatBot.cs b/MinecraftClient/Scripting/ChatBot.cs
+index b8f21e35..7ad6c7f0 100644
+--- a/MinecraftClient/Scripting/ChatBot.cs
++++ b/MinecraftClient/Scripting/ChatBot.cs
+@@ -528,6 +528,13 @@ namespace MinecraftClient.Scripting
+         /// <param name="health">The health of the entity</param>
+         public virtual void OnEntityHealth(Entity entity, float health) { }
+ 
++        /// <summary>
++        /// Called when the local player receives damage. The source ids are the
++        /// server's damage-source entity ids; sourceDirectId/sourceCauseId can be
++        /// resolved against GetEntities() to identify an attacking player/mob.
++        /// </summary>
++        public virtual void OnPlayerDamage(int sourceTypeId, int sourceCauseId, int sourceDirectId, Location? sourcePosition) { }
++
+         /// <summary>
+         /// Called when the metadata of an entity changed
+         /// </summary>
+diff --git a/MinecraftClient/Settings.cs b/MinecraftClient/Settings.cs
+index c594a336..c2838aad 100644
+--- a/MinecraftClient/Settings.cs
++++ b/MinecraftClient/Settings.cs
+@@ -1,3 +1,6 @@
++// Modified by G_ues on 2026-11-11
++// Originally part of Minecraft Console Client (MCCTeam), CDDL-1.0
++// This file (modifications) is licensed under CDDL-1.0
+ using System;
+ using System.Collections.Generic;
+ using System.Diagnostics.CodeAnalysis;
+@@ -1893,6 +1896,13 @@ namespace MinecraftClient
+                     set { ChatBots.RemoteControl.Config = value; ChatBots.RemoteControl.Config.OnSettingUpdate(); }
+                 }
+ 
++                [TomlPrecedingComment("$ChatBot.G_ues的机器人$")]
++                public ChatBots.G_ues的机器人.Configs G_ues的机器人
++                {
++                    get { return ChatBots.G_ues的机器人.Config; }
++                    set { ChatBots.G_ues的机器人.Config = value; ChatBots.G_ues的机器人.Config.OnSettingUpdate(); }
++                }
++				
+                 [TomlPrecedingComment("$ChatBot.ReplayCapture$")]
+                 public ChatBots.ReplayCapture.Configs ReplayCapture
+                 {
+@@ -1942,6 +1952,23 @@ namespace MinecraftClient
+                         ChatBots.McpServer.Config.OnSettingUpdate();
+                     }
+                 }
++
++                [TomlPrecedingComment("$ChatBot.Ai2b2t$")]
++                public ChatBots.Ai2b2t.Configs Ai2b2t
++                {
++                    get { return ChatBots.Ai2b2t.Config; }
++                    set
++                    {
++                        ChatBots.Ai2b2t.Config = value ?? new ChatBots.Ai2b2t.Configs();
++                        ChatBots.Ai2b2t.Config.OnSettingUpdate();
++                    }
++                }
++				
++                public void OnSettingUpdate()
++                {
++                    G_ues的机器人.OnSettingUpdate();
++                    this.Ai2b2t.OnSettingUpdate();
++                }
+             }
+         }
+ 

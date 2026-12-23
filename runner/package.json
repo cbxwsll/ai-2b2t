@@ -1,0 +1,15 @@
+{
+  "name": "ai2b2t-runner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ai-2b2t PC runner daemon: connects the home PC to the cloud hub, launches headless MCC clients and executes agent RPCs.",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
