@@ -49,31 +49,12 @@
 
     <section class="map-panel">
       <div class="map-toolbar">
-        <select id="dimensionSelect">
-          <option value="minecraft:overworld">主世界</option>
-          <option value="minecraft:the_nether">下界</option>
-          <option value="minecraft:the_end">末地</option>
-        </select>
-        <button id="centerBot" type="button">定位机器人</button>
-        <button id="fitAll" type="button">适配全部</button>
-        <button id="zoomIn" type="button">＋</button>
-        <button id="zoomOut" type="button">－</button>
         <label class="check"><input id="showBase" type="checkbox" checked> 基地范围</label>
         <label class="check"><input id="showWaypoints" type="checkbox" checked> 地标</label>
         <label class="check"><input id="showPlayers" type="checkbox" checked> 玩家</label>
-        <span id="cursorCoords" class="muted mono"></span>
+        <span class="muted">每个机器人一个视图；滚轮/滑块缩放，拖动平移；点“跟随”回到机器人。</span>
       </div>
-      <div class="canvas-wrap">
-        <canvas id="map"></canvas>
-        <div class="map-legend" id="mapLegend">
-          <span><i class="swatch bot"></i>机器人</span>
-          <span><i class="swatch player"></i>玩家</span>
-          <span><i class="swatch waypoint"></i>地标</span>
-          <span><i class="swatch base"></i>基地</span>
-          <span><i class="swatch trail"></i>轨迹</span>
-          <span class="muted">滚轮缩放 · 拖动平移</span>
-        </div>
-      </div>
+      <div id="mapViews" class="map-views"></div>
     </section>
   </main>
 

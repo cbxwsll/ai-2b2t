@@ -139,10 +139,63 @@ button:hover { border-color: var(--accent-2); }
   border-bottom: 1px solid var(--line);
   background: #0e1528;
 }
+.map-views {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+  padding: 10px;
+  overflow: hidden;
+}
+.map-views.multi {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.map-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: #0d1425;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.map-pane.active {
+  border-color: var(--accent-2);
+  box-shadow: 0 0 0 1px rgba(96, 165, 250, .28);
+}
+.map-pane-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  background: #0e1528;
+  border-bottom: 1px solid var(--line);
+}
+.map-pane-title { font-weight: 600; font-size: 12px; }
+.map-pane-pos { font-size: 11px; color: var(--muted); }
+.map-pane-controls { margin-left: auto; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.map-pane-controls button { padding: 2px 7px; font-size: 11px; }
+.map-pane-controls button.active { border-color: var(--accent); color: var(--accent); }
+.map-pane-controls input[type="range"] { width: 86px; }
+.map-pane-controls .pane-scale { min-width: 48px; text-align: right; font-size: 11px; }
+.map-pane .canvas-wrap { flex: 1; min-height: 180px; }
+.map-cursor {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgba(10, 16, 32, .82);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+}
 .check { color: var(--muted); display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
-#cursorCoords { margin-left: auto; font-size: 11px; }
 .canvas-wrap { position: relative; flex: 1; min-height: 320px; overflow: hidden; }
-#map { display: block; width: 100%; height: 100%; }
+.map-pane canvas, #map { display: block; width: 100%; height: 100%; }
 .map-legend {
   position: absolute;
   left: 10px;
@@ -169,4 +222,5 @@ button:hover { border-color: var(--accent-2); }
   .layout { grid-template-columns: 1fr; }
   .sidebar { max-height: none; }
   .map-panel { height: 65vh; }
+  .map-views.multi { grid-template-columns: 1fr; overflow-y: auto; }
 }

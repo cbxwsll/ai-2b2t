@@ -118,12 +118,18 @@ async function buildSnapshot(requestedAccountId) {
     selectedAccountId = running?.id || accounts[0]?.id || '';
   }
   const selected = accounts.find((a) => a.id === selectedAccountId) || null;
-  let observation = null;
-  if (selected && selected.running) {
-    try { observation = await observeAccount(selected.id); } catch (err) {
-      observation = { error: String(err?.message || err) };
+  // Observe every running account (at most 3 with the runner limits) so the
+  // dashboard can show one live map per bot, side by side. Selected account
+  // keeps a top-level `observation` for the sidebar for backwards compatibility.
+  const runningAccounts = accounts.filter((a) => a.running).slice(0, 3);
+  const observations = await Promise.all(runningAccounts.map(async (a) => {
+    try {
+      return { accountId: a.id, observation: await observeAccount(a.id) };
+    } catch (err) {
+      return { accountId: a.id, observation: { error: String(err?.message || err) } };
     }
-  }
+  }));
+  const observation = observations.find((o) => o.accountId === selectedAccountId)?.observation || null;
 
   const plan = state.plan && typeof state.plan === 'object' ? state.plan : {};
   const memory = state.memory && typeof state.memory === 'object' ? state.memory : {};
@@ -165,6 +171,7 @@ async function buildSnapshot(requestedAccountId) {
       } : {},
       pearlPoints: memory.pearlPoints && typeof memory.pearlPoints === 'object' ? memory.pearlPoints : {},
     },
+    observations,
     observation,
   };
 }

@@ -46,7 +46,7 @@ DSH 插件 (plugin/) ── HTTP ── 云端 hub (cloud/) ── WebSocket ─
   - `AI` 也可以用 `mcc_block_scan`/`mcc_blocks_find`/`mcc_entities_list` 读已加载世界。
 - **存储整理**：`storage_scan` / `storage_put` / `storage_take` / `storage_rebalance`，按 `memory.storage` 的“区域→类别→箱子”规则移动物品。
 - **输出精简**：`status` 合并账号、只显示活动 job；`observe` 默认不返回背包/玩家/事件，私信默认最近 3 条；需要时显式传 `includeInventory`/`includePlayers`/`includeEvents`。
-- **本地仪表盘**：只读网页实时看机器人状态、背包、聊天、计划；canvas 地图显示机器人/轨迹/地标/基地范围/箱子/附近玩家，支持缩放平移和维度切换。
+- **本地仪表盘**：只读网页实时看机器人状态、背包、聊天、计划；地图以机器人居中（默认约 4 px/格），每个在线机器人一个视图，多个时左右分屏；支持滚轮/滑块缩放、拖动平移、跟随开关、光标/机器人坐标、维度切换，并显示轨迹/地标/基地范围/箱子/附近玩家。
 
 ## 快速开始
 
