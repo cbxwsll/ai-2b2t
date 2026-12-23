@@ -16,7 +16,7 @@ tool call does.
 | `ai2b2t_observe` | Compact snapshot: phase, position, health, chat, private messages, threats, damage, entities, active jobs. Inventory/players/events are opt-in. |
 | `ai2b2t_action` | One gameplay action, including an `mcp` pass-through to any MCC tool. |
 | `ai2b2t_batch` | Sequential steps (`action`/`mcp`/`macro`/`wait`/`wait_until`) in one runner call. |
-| `ai2b2t_macro` | High-level macro: `goto`, `travel`, `mine`, `follow`, `combat`, `eat`, `equip`, `offhand`, `auto_totem`, `pearl`, `pearl_go`, `storage_scan/put/take/rebalance`, `stop`. |
+| `ai2b2t_macro` | High-level macro: `goto`/`travel` (nearby reachable fallback by default; `near:false` or `radius` to control), `mine`, `follow`, `combat`, `eat`, `equip`, `offhand`, `auto_totem`, `pearl`, `pearl_go`, `storage_scan/put/take/rebalance`, `stop`. |
 | `ai2b2t_travel` | Walk/path to coordinates and wait until arrival or a problem. |
 | `ai2b2t_plan` | Cloud plan: `get`, `set`, `step`. |
 | `ai2b2t_memory` | Cloud key-value memory: `get`, `set`, `delete`. |

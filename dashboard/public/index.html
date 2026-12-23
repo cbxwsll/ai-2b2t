@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ai-2b2t · 本地仪表盘</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">ai-2b2t <span>本地仪表盘</span></div>
+    <div class="conn"><span id="connDot" class="dot"></span><span id="connText">连接中…</span></div>
+    <label class="picker">账号 <select id="accountSelect"></select></label>
+    <span id="updated" class="muted"></span>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <section class="card" id="accountCard">
+        <h2>机器人状态</h2>
+        <div id="accountBody" class="body">等待数据…</div>
+      </section>
+
+      <section class="card" id="planCard">
+        <h2>任务计划</h2>
+        <div id="planBody" class="body">—</div>
+      </section>
+
+      <section class="card" id="inventoryCard">
+        <h2>背包</h2>
+        <div id="inventoryBody" class="body">—</div>
+      </section>
+
+      <section class="card" id="playersCard">
+        <h2>附近玩家 / 实体</h2>
+        <div id="playersBody" class="body">—</div>
+      </section>
+
+      <section class="card" id="chatCard">
+        <h2>聊天 / 私信</h2>
+        <div id="chatBody" class="body">—</div>
+      </section>
+
+      <section class="card" id="waypointsCard">
+        <h2>地标</h2>
+        <div id="waypointsBody" class="body">—</div>
+      </section>
+    </aside>
+
+    <section class="map-panel">
+      <div class="map-toolbar">
+        <select id="dimensionSelect">
+          <option value="minecraft:overworld">主世界</option>
+          <option value="minecraft:the_nether">下界</option>
+          <option value="minecraft:the_end">末地</option>
+        </select>
+        <button id="centerBot" type="button">定位机器人</button>
+        <button id="fitAll" type="button">适配全部</button>
+        <button id="zoomIn" type="button">＋</button>
+        <button id="zoomOut" type="button">－</button>
+        <label class="check"><input id="showBase" type="checkbox" checked> 基地范围</label>
+        <label class="check"><input id="showWaypoints" type="checkbox" checked> 地标</label>
+        <label class="check"><input id="showPlayers" type="checkbox" checked> 玩家</label>
+        <span id="cursorCoords" class="muted mono"></span>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="map"></canvas>
+        <div class="map-legend" id="mapLegend">
+          <span><i class="swatch bot"></i>机器人</span>
+          <span><i class="swatch player"></i>玩家</span>
+          <span><i class="swatch waypoint"></i>地标</span>
+          <span><i class="swatch base"></i>基地</span>
+          <span><i class="swatch trail"></i>轨迹</span>
+          <span class="muted">滚轮缩放 · 拖动平移</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

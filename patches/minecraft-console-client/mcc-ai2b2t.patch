@@ -2881,7 +2881,7 @@ index 00000000..9a8bd644
 +}
 +}
 diff --git a/MinecraftClient/Mapping/Movement.cs b/MinecraftClient/Mapping/Movement.cs
-index 0e972e09..983e4e95 100644
+index 0e972e09..fee3358f 100644
 --- a/MinecraftClient/Mapping/Movement.cs
 +++ b/MinecraftClient/Mapping/Movement.cs
 @@ -1,4 +1,4 @@
@@ -2890,7 +2890,22 @@ index 0e972e09..983e4e95 100644
  using System.Collections.Generic;
  using System.Threading;
  using System.Threading.Tasks;
-@@ -185,9 +185,14 @@ namespace MinecraftClient.Mapping
+@@ -71,7 +71,13 @@ namespace MinecraftClient.Mapping
+                     if (CanMove(world, location, dir) && IsOnGround(world, Move(location, dir)) &&
+                         (allowUnsafe || IsSafe(world, Move(location, dir))))
+                         availableMoves.Add(Move(location, dir));
+-                availableMoves.Add(Move(location, Direction.Down));
++                Location down = Move(location, Direction.Down);
++                // Only fall into a genuinely open column with a safe landing; never
++                // tunnel through solid roofs or drop blindly into a 1-block shaft.
++                if (!world.GetBlock(down).Type.IsSolid()
++                    && !world.GetBlock(Move(down, Direction.Up)).Type.IsSolid()
++                    && (allowUnsafe || IsSafe(world, down)))
++                    availableMoves.Add(down);
+             }
+ 
+             return availableMoves;
+@@ -185,9 +191,14 @@ namespace MinecraftClient.Mapping
              if (minOffset > maxOffset)
                  throw new ArgumentException("minOffset must be lower or equal to maxOffset", nameof(minOffset));
  
@@ -2908,7 +2923,7 @@ index 0e972e09..983e4e95 100644
  
              // We always use distance squared so our limits must also be squared.
              minOffset *= minOffset;
-@@ -254,6 +259,16 @@ namespace MinecraftClient.Mapping
+@@ -254,6 +265,16 @@ namespace MinecraftClient.Mapping
              return null;
          }
  
@@ -2925,7 +2940,25 @@ index 0e972e09..983e4e95 100644
          /// <summary>
          /// Helper function for CalculatePath(). Backtrack from goal to start to reconstruct a step-by-step path.
          /// </summary>
-@@ -713,4 +728,4 @@ namespace MinecraftClient.Mapping
+@@ -590,7 +611,16 @@ namespace MinecraftClient.Mapping
+             {
+                 // Move vertical
+                 case Direction.Down:
+-                    return IsClimbing(world, Move(location, Direction.Down)) || !IsOnGround(world, location);
++                    {
++                        Location down = Move(location, Direction.Down);
++                        // Descending must enter a passable block. The old check only
++                        // looked at whether the player was on ground, so a node that
++                        // was not recognized as grounded could be routed straight down
++                        // through a solid obsidian/netherite roof.
++                        return (IsClimbing(world, down) || !IsOnGround(world, location))
++                               && !world.GetBlock(down).Type.IsSolid()
++                               && !world.GetBlock(Move(down, Direction.Up)).Type.IsSolid();
++                    }
+                 case Direction.Up:
+                     bool nextTwoBlocks =
+                         !world.GetBlock(Move(Move(location, Direction.Up), Direction.Up)).Type.IsSolid();
+@@ -713,4 +743,4 @@ namespace MinecraftClient.Mapping
              return true;
          }
      }
@@ -2933,7 +2966,7 @@ index 0e972e09..983e4e95 100644
 \ No newline at end of file
 +}
 diff --git a/MinecraftClient/McClient.cs b/MinecraftClient/McClient.cs
-index 971449f2..acfcbf0a 100644
+index 971449f2..cb0a6e60 100644
 --- a/MinecraftClient/McClient.cs
 +++ b/MinecraftClient/McClient.cs
 @@ -1,3 +1,6 @@
@@ -2959,7 +2992,79 @@ index 971449f2..acfcbf0a 100644
              if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MCC_FILE_INPUT")))
                  BotLoad(new FileInputBot());
          }
-@@ -1794,6 +1799,12 @@ namespace MinecraftClient
+@@ -697,36 +702,49 @@ namespace MinecraftClient
+                         physicsInitialized = true;
+                     }
+ 
+-                    // Navigate pathfinding: set input based on current path
+-                    UpdatePathfindingInput();
++                    // Do not predict/fall through a chunk that has not been sent yet.
++                    // If the server position is in a half-block spot and the client's
++                    // chunk is still air, ticking physics here made the bot sink/drift
++                    // while the server kept correcting it. Hold the authoritative
++                    // position until the column is loaded.
++                    ChunkColumn? currentChunk = world.GetChunkColumn(location);
++                    if (currentChunk is not null && currentChunk.FullyLoaded)
++                    {
++                        // Navigate pathfinding: set input based on current path
++                        UpdatePathfindingInput();
+ 
+-                    // Sync yaw/pitch if explicitly set (by commands/bots)
+-                    if (_yaw is not null) playerPhysics.Yaw = _yaw.Value;
+-                    if (_pitch is not null) playerPhysics.Pitch = _pitch.Value;
++                        // Sync yaw/pitch if explicitly set (by commands/bots)
++                        if (_yaw is not null) playerPhysics.Yaw = _yaw.Value;
++                        if (_pitch is not null) playerPhysics.Pitch = _pitch.Value;
+ 
+-                    // Update environment flags (water, lava, climbable)
+-                    playerPhysics.UpdateEnvironment(world);
++                        // Update environment flags (water, lava, climbable)
++                        playerPhysics.UpdateEnvironment(world);
+ 
+-                    // Apply movement input
+-                    playerPhysics.ApplyInput(physicsInput);
++                        // Apply movement input
++                        playerPhysics.ApplyInput(physicsInput);
+ 
+-                    // Run one physics tick
+-                    playerPhysics.Tick(world);
++                        // Run one physics tick
++                        playerPhysics.Tick(world);
+ 
+-                    // Sync back to MCC location
+-                    location = new Location(
+-                        playerPhysics.Position.X,
+-                        playerPhysics.Position.Y,
+-                        playerPhysics.Position.Z);
++                        // Sync back to MCC location
++                        location = new Location(
++                            playerPhysics.Position.X,
++                            playerPhysics.Position.Y,
++                            playerPhysics.Position.Z);
+ 
+-                    playerYaw = _yaw ?? playerYaw;
+-                    playerPitch = _pitch ?? playerPitch;
++                        playerYaw = _yaw ?? playerYaw;
++                        playerPitch = _pitch ?? playerPitch;
+ 
+-                    // Send position packet
+-                    handler.SendLocationUpdate(location, playerPhysics.OnGround, playerPhysics.HorizontalCollision, _yaw, _pitch);
++                        // Send position packet
++                        handler.SendLocationUpdate(location, playerPhysics.OnGround, playerPhysics.HorizontalCollision, _yaw, _pitch);
+ 
+-                    _yaw = null;
+-                    _pitch = null;
++                        _yaw = null;
++                        _pitch = null;
++                    }
++                    else
++                    {
++                        physicsInput.Reset();
++                    }
+                 }
+             }
+ 
+@@ -1794,6 +1812,12 @@ namespace MinecraftClient
                  }
                  else
                  {
@@ -2972,7 +3077,7 @@ index 971449f2..acfcbf0a 100644
                      pathTarget = null;
                      path = Movement.CalculatePath(world, location, goal, allowUnsafe, maxOffset, minOffset, timeout ?? TimeSpan.FromSeconds(5));
                      return path is not null;
-@@ -3096,6 +3107,20 @@ namespace MinecraftClient
+@@ -3096,6 +3120,20 @@ namespace MinecraftClient
          /// <summary>
          /// Attempt to dig a block at the specified location
          /// </summary>
@@ -2993,7 +3098,7 @@ index 971449f2..acfcbf0a 100644
          /// <param name="location">Location of block to dig</param>
          /// <param name="swingArms">Also perform the "arm swing" animation</param>
          /// <param name="lookAtBlock">Also look at the block before digging</param>
-@@ -3611,7 +3636,8 @@ namespace MinecraftClient
+@@ -3611,7 +3649,8 @@ namespace MinecraftClient
          {
              double dx = target.X - location.X;
              double dz = target.Z - location.Z;
@@ -3003,7 +3108,7 @@ index 971449f2..acfcbf0a 100644
              double distSqr = dx * dx + dz * dz;
  
              if (distSqr < 0.01) return; // Close enough horizontally
-@@ -3624,8 +3650,11 @@ namespace MinecraftClient
+@@ -3624,8 +3663,11 @@ namespace MinecraftClient
  
              physicsInput.Forward = true;
  
@@ -3017,7 +3122,7 @@ index 971449f2..acfcbf0a 100644
                  physicsInput.Jump = true;
  
              // Map MovementSpeed setting: 1=sneak, 2-4=walk, 5=sprint
-@@ -3635,6 +3664,30 @@ namespace MinecraftClient
+@@ -3635,6 +3677,30 @@ namespace MinecraftClient
                  physicsInput.Sneak = true;
          }
  
@@ -3048,7 +3153,7 @@ index 971449f2..acfcbf0a 100644
          /// <summary>
          /// Check if the client is currently processing a Movement.
          /// </summary>
-@@ -4167,6 +4220,17 @@ namespace MinecraftClient
+@@ -4167,6 +4233,17 @@ namespace MinecraftClient
              DispatchBotEvent(bot => bot.OnKilled(entities[killerEntityId], chatMessage));
          }
  

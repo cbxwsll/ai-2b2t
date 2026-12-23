@@ -59,6 +59,10 @@ async function macroGoto(ops, rec, params, { signal }) {
     ? { x: Number(pos.x), y: Number(pos.y), z: Number(pos.z) }
     : null;
   const totalHorizontal = start ? Math.hypot(x - start.x, z - start.z) : 0;
+  // "Walk next to this block" semantics: if the exact target has no path,
+  // retry once with an A* offset so the bot stops at the nearest reachable
+  // standable position. Pass near:false to require the exact coordinate.
+  const nearFallback = params.near === false ? 0 : clamp(optNumber(params, 'radius', 2), 0, 6);
   // Never plan through unloaded chunks. Long moves are broken into short legs
   // so the server can stream terrain and MCC can re-plan as chunks arrive.
   const LEG = clamp(optNumber(params, 'leg', 24), 8, 64);
@@ -67,7 +71,8 @@ async function macroGoto(ops, rec, params, { signal }) {
   let legs = 0;
 
   const moveLeg = async (tx, ty, tz, legTimeoutMs, isFinal) => {
-    const legMaxOffset = isFinal ? optNumber(params, 'maxOffset', 0) : Math.max(optNumber(params, 'maxOffset', 0), 2);
+    let legMaxOffset = isFinal ? optNumber(params, 'maxOffset', 0) : Math.max(optNumber(params, 'maxOffset', 0), 2);
+    let fallbackTried = false;
     let lastErr = null;
     for (let attempt = 0; attempt < 6; attempt += 1) {
       try {
@@ -85,13 +90,19 @@ async function macroGoto(ops, rec, params, { signal }) {
           },
           { signal, timeoutMs: callTimeout(ops, legTimeoutMs + 30000) }
         );
-        return res?.data || {};
+        return { ...(res?.data || {}), ...(fallbackTried ? { nearFallback: true } : {}) };
       } catch (err) {
         if (isCancelled(err)) throw err;
         lastErr = err;
         const text = String(err?.message || err);
         if (/chunk_not_loaded|chunk not loaded|ChunkNotLoad/i.test(text) && attempt < 5) {
           await sleep(900, signal);
+          continue;
+        }
+        if (!fallbackTried && isFinal && nearFallback > 0 && legMaxOffset < nearFallback
+            && (isIncomplete(err) || /path_not_found|action_incomplete|unreachable/i.test(text))) {
+          legMaxOffset = nearFallback;
+          fallbackTried = true;
           continue;
         }
         break;
@@ -150,6 +161,7 @@ async function macroGoto(ops, rec, params, { signal }) {
     distanceMoved: d.distanceMoved ?? null,
     finalDistance: d.finalDistance ?? null,
     legs,
+    ...(d.nearFallback ? { nearFallback: true, nearRadius: nearFallback } : {}),
   };
 }
 

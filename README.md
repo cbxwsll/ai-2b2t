@@ -19,6 +19,7 @@ DSH 插件 (plugin/) ── HTTP ── 云端 hub (cloud/) ── WebSocket ─
 | `plugin/` | DSH host 插件，注册 13 个 `ai2b2t_*` 工具和一段系统提示 |
 | `runner/` | PC 常驻进程：启动/调度 MCC、MCP 调用、账号队列调度、安全策略、宏、存储整理 |
 | `cloud/` | Node 22 云端 hub：plan/memory/accounts/jobs、状态持久化、runner 中继（REST + WebSocket） |
+| `dashboard/` | 本地只读网页（默认 `127.0.0.1:8899`）：实时状态 + 可视化地图 |
 | `patches/minecraft-console-client/` | 对上游 MCC 的补丁 + 新增 bot（`Ai2b2t.cs`）；MCC 本体不在此仓库 |
 | `scripts/` | runner 启停、Xaero 地标导入 |
 | `contract/protocol.md` | 插件 ↔ hub ↔ runner 的线协议与数据模型 |
@@ -36,7 +37,8 @@ DSH 插件 (plugin/) ── HTTP ── 云端 hub (cloud/) ── WebSocket ─
   - 敌对生物自动打；中立不打；玩家打 3 次以上才进入 10 分钟仇恨（主动 PvP 需显式允许）。
 - **副手自动图腾**：后台检测，用 `mcc_swap_offhand`（等价 F）把图腾换到副手，不占主手。
 - **NoHunger**：MCC 层默认开启（`MCC_NO_HUNGER=1`，做法参考 Meteor AntiHunger）。
-- **长途移动**：`ai2b2t_travel` 阻塞等待；`goto/travel` 自动拆成约 24 格短腿；未加载区块拒绝寻路。
+- **长途移动**：`ai2b2t_travel` 阻塞等待；`goto/travel` 自动拆成约 24 格短腿；未加载区块拒绝寻路；A* 下降节点必须进入空地且落点安全，不再穿过实心屋顶。
+- **靠近方块**：`goto/travel` 精确目标无路时自动按半径搜索可达站位（默认 2 格，`radius` 最大 6，`near:false` 关闭），用于“走到箱子/拉杆旁边”。
 - **珍珠点**：`/tell <bot> <点名字>` 精确触发；100 格内走过去右键拉杆；校验目标必须是拉杆/活板门/按钮/门。
 - **基地/地标**：
   - `memory.waypoints` 可写地标库；`ai2b2t_waypoints` 支持 list/get/add/update/delete。
@@ -44,6 +46,7 @@ DSH 插件 (plugin/) ── HTTP ── 云端 hub (cloud/) ── WebSocket ─
   - `AI` 也可以用 `mcc_block_scan`/`mcc_blocks_find`/`mcc_entities_list` 读已加载世界。
 - **存储整理**：`storage_scan` / `storage_put` / `storage_take` / `storage_rebalance`，按 `memory.storage` 的“区域→类别→箱子”规则移动物品。
 - **输出精简**：`status` 合并账号、只显示活动 job；`observe` 默认不返回背包/玩家/事件，私信默认最近 3 条；需要时显式传 `includeInventory`/`includePlayers`/`includeEvents`。
+- **本地仪表盘**：只读网页实时看机器人状态、背包、聊天、计划；canvas 地图显示机器人/轨迹/地标/基地范围/箱子/附近玩家，支持缩放平移和维度切换。
 
 ## 快速开始
 
@@ -130,7 +133,17 @@ cd runner; npm start
 
 插件安装后会出现 13 个工具：`ai2b2t_status/start/stop/observe/action/batch/macro/travel/plan/memory/waypoints/accounts/job`。详见 [`plugin/README.md`](plugin/README.md)。
 
-### 5. 账号与地标
+### 5. 本地仪表盘（可选）
+
+```powershell
+# 在 ai-2b2t 根目录
+pwsh -File scripts\start-dashboard.ps1
+# 打开 http://127.0.0.1:8899
+```
+
+仪表盘读取 `.secrets/hub.json`，只监听本机回环地址；不向页面发送 token。它只读，不会启停机器人。详细说明见 [`dashboard/README.md`](dashboard/README.md)。
+
+### 6. 账号与地标
 
 - 账号建议通过 DSH 工具 `ai2b2t_accounts` 管理（密码只写不读），或编辑本地 `.secrets/hub.json`。
 - 可选：把你的 Xaero 小地图命名地标导入云端：
@@ -155,7 +168,8 @@ XAERO_DIR="..." node scripts/import-waypoints.mjs
 这是可用的最小版本，不是全功能版：
 
 - **MCC 协议固定 1.20.4**。实测：1.20.1 在出生点会读到鬼影方块；1.20.6 区块读空；1.21.11/26.1 区块 NBT 解析崩溃；1.20.4 当前最稳。
-- 出生点废墟仍有 1 格坑/蛛网/屋顶边缘，A* 可能卡住；已加半格起点、跳跃目标面、未加载区块拒绝、24 格短腿与 45-60s 到点等待，但自动路线（进地狱、下道、基地）**还没有端到端跑通**。
+- 已加：半格起点修正、跳跃目标面高度、A* 下降节点必须进入空地且落点安全（防穿实心屋顶）、未加载区块时的物理保护、长距离 24 格短腿、45-60s 到点等待、靠近方块自动寻找可达站位。
+- 仍未完全解决：在传送门屋顶（约 `-121,320,50`）客户端 1.20.4 把 `y=319/318` 的实心屋顶读成空气，而服务器把机器人托在 `y=320`；A* 仍可能把不可见屋顶当成竖井，需要继续处理协议/区块数据或服务器方块同步。出生点也有玩家蹲杀；目前只能等对方离开、提高存活率或换路线。自动路线（进地狱、下道、基地）**还没有端到端跑通**。
 - 鞘翅飞行未实现。
 - 存储整理宏已实现，尚未在真实仓库完成装/取/整理的完整实测。
 - 敌对生物/玩家仇恨、无饥饿、自动图腾已有代码/部分实测，真实战斗仍需验证。
@@ -164,7 +178,7 @@ XAERO_DIR="..." node scripts/import-waypoints.mjs
 
 ## 许可证
 
-- 本仓库自有代码（`runner/`、`plugin/`、`cloud/`、`scripts/`、文档）：**MIT**，见 [`LICENSE`](LICENSE)。
+- 本仓库自有代码（`runner/`、`plugin/`、`cloud/`、`dashboard/`、`scripts/`、文档）：**MIT**，见 [`LICENSE`](LICENSE)。
 - `patches/minecraft-console-client/` 下的 MCC 补丁及新增文件：**CDDL 1.0**，见 [`patches/minecraft-console-client/LICENSE.md`](patches/minecraft-console-client/LICENSE.md)。
 - 上游 [Minecraft-Console-Client](https://github.com/MCCTeam/Minecraft-Console-Client) 为 CDDL 1.0；第三方依赖见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
