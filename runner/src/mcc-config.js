@@ -85,7 +85,7 @@ export function generateMccConfig({ config, account, mcpPort, stateFile, instanc
     'AutoLogin = true',
     `AutoRegister = ${account.autoRegister === false ? 'false' : 'true'}`,
     'AutoQuiz = true',
-    'AutoEnter = true',
+    `AutoEnter = ${process.env.AI2B2T_NO_AUTOENTER === '1' ? 'false' : 'true'}`,
     'AutoCheckin = false',
     'Debug = true',
     '',
@@ -96,7 +96,9 @@ export function generateMccConfig({ config, account, mcpPort, stateFile, instanc
     '',
   ];
   if (process.env.AI2B2T_MCC_DEBUG === '1') {
-    lines.push('[Logging]', 'DebugMessages = true', '');
+    lines.push('[Logging]', 'DebugMessages = true');
+    if (process.env.AI2B2T_MCC_PACKET_DEBUG === '1') lines.push('PacketDebugMessages = true');
+    lines.push('');
   }
   return lines.join('\n');
 }

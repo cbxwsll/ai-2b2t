@@ -1,9 +1,9 @@
 diff --git a/MinecraftClient/ChatBots/Ai2b2t.cs b/MinecraftClient/ChatBots/Ai2b2t.cs
 new file mode 100644
-index 00000000..4b19360b
+index 00000000..9a339233
 --- /dev/null
 +++ b/MinecraftClient/ChatBots/Ai2b2t.cs
-@@ -0,0 +1,1823 @@
+@@ -0,0 +1,1862 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -58,9 +58,11 @@ index 00000000..4b19360b
 +            public bool AutoCheckin = false;
 +            public bool Debug = false;
 +            public int QuizDelayTicks = 5;
-+            public int EnterDelayTicks = 40;
-+            public int EnterRetryTicks = 40;
-+            public int EnterMaxAttempts = 15;
++            // Match the reference bot: wait ~2.5s after /l, use the join item
++            // once, then wait for queue/main instead of spamming it every 2s.
++            public int EnterDelayTicks = 50;
++            public int EnterRetryTicks = 120;
++            public int EnterMaxAttempts = 2;
 +            public int AuthRetryTicks = 80;
 +            public int AuthMaxAttempts = 6;
 +            public bool ClickJoinContainer = true;
@@ -676,6 +678,16 @@ index 00000000..4b19360b
 +            // Fallback: leave the login spawn (0.5, 0.5) for a sustained period.
 +            // Do not override an observed adventure game mode; that can be the
 +            // server's bot-check teleport, which is handled as an error.
++            // The main world is the only 384-high dimension; its chunks arrive
++            // with minY -63/height 384 while the login lobby is 0/256. Some
++            // main-server sessions still report adventure mode, so use the
++            // height change as a reliable main-world signal.
++            if (server != "main" && phase != "main" && !blocked
++                && World.GetDimension().height >= 384)
++            {
++                EnterMain("height");
++            }
++
 +            bool far = Math.Abs(posX - 0.5) > 0.5 || Math.Abs(posZ - 0.5) > 0.5;
 +            bool canUsePositionFallback = server != "main" && phase != "main" && !blocked
 +                                          && loggedIn && !gmIsAdventure
@@ -737,6 +749,10 @@ index 00000000..4b19360b
 +                return;
 +
 +            DebugLog(source + " text: " + clean);
++
++            // Modern servers deliver the queue position as title/subtitle/action
++            // bar packets, not just chat; latch it from every text source.
++            TryUpdateQueue(clean);
 +
 +            if (IsBotCheckText(clean))
 +            {
@@ -976,6 +992,21 @@ index 00000000..4b19360b
 +        {
 +            loggedIn = true;
 +            server = "login";
++            // The action bar may already have reported a queue position before
++            // this title arrives; never let a delayed login-success message
++            // overwrite the latched queue state and restart the compass spam.
++            if (queueSeen)
++            {
++                phase = "queue";
++                prompt = "none";
++                enterActive = false;
++                authSendCount = 0;
++                loginSentForPrompt = false;
++                registerSentForPrompt = false;
++                Log(Translations.bot_ai2b2t_login_success);
++                PersistState();
++                return;
++            }
 +            phase = "login_success";
 +            prompt = Config.AutoEnter ? "compass" : "none";
 +            lastError = null;
@@ -1336,6 +1367,8 @@ index 00000000..4b19360b
 +        {
 +            if (!Config.AutoLogin || !Config.AutoEnter || blocked || loggedIn)
 +                return;
++            if (queueSeen || phase == "queue")
++                return;
 +            if (server == "main" || phase == "main" || phase == "disconnected" || phase == "error")
 +                return;
 +            if (prompt == "login" || prompt == "register" || phase == "login" || phase == "register")
@@ -1347,17 +1380,19 @@ index 00000000..4b19360b
 +                // Mirror the user's original pearl bot: send /l, wait ~2.5s,
 +                // then use the hotbar join item even if no success text arrived.
 +                DebugLog("fallback: using join item without login success title");
-+                loggedIn = true;
 +                phase = "entering";
 +                prompt = "compass";
 +                enterActive = true;
 +                enterAttempts = 0;
 +                enterNextTick = tick + 10;
 +                joinHotbarSlot = 2;
++                fallbackEnterAtTick = 0;
 +                PersistState();
 +                return;
 +            }
-+            if (joinTick <= 0 || tick - joinTick < 80)
++            // Reference bot sends /l immediately when it detects the login
++            // lobby at X=0.5/Z=0.5 instead of waiting for an auto-login title.
++            if (joinTick <= 0 || tick - joinTick < 5)
 +                return;
 +
 +            loginFallbackTried = true;
@@ -1404,12 +1439,16 @@ index 00000000..4b19360b
 +                slot = joinHotbarSlot;
 +
 +            bool changed = false;
-+            try { changed = ChangeSlot((short)slot); }
-+            catch (Exception ex) { DebugLog("ChangeSlot failed: " + ex.Message); }
-+
 +            bool used = false;
-+            try { used = UseItemInHand(); }
-+            catch (Exception ex) { DebugLog("UseItemInHand failed: " + ex.Message); }
++            try
++            {
++                // Exact sequence from the reference bot: change to hotbar slot
++                // 3 (1-based, same as slot 2 here) and use it via execmulti.
++                PerformInternalCommand("execmulti changeslot 3 -> useitem");
++                changed = true;
++                used = true;
++            }
++            catch (Exception ex) { DebugLog("execmulti join failed: " + ex.Message); }
 +
 +            lastEnterUseTick = tick;
 +            enterAttempts++;
@@ -2975,7 +3014,7 @@ index abfda749..cf2e7164 100644
          }
  
 diff --git a/MinecraftClient/Mapping/Movement.cs b/MinecraftClient/Mapping/Movement.cs
-index 0e972e09..6daf8d6d 100644
+index 0e972e09..a970896f 100644
 --- a/MinecraftClient/Mapping/Movement.cs
 +++ b/MinecraftClient/Mapping/Movement.cs
 @@ -1,4 +1,4 @@
@@ -2984,7 +3023,29 @@ index 0e972e09..6daf8d6d 100644
  using System.Collections.Generic;
  using System.Threading;
  using System.Threading.Tasks;
-@@ -71,7 +71,13 @@ namespace MinecraftClient.Mapping
+@@ -64,6 +64,21 @@ namespace MinecraftClient.Mapping
+                     if (CanMove(world, location, dir) && (allowUnsafe || IsSafe(world, dest)))
+                         availableMoves.Add(dest);
+                 }
++                // Step off a 1x1 pillar/ledge onto the floor below. A* only
++                // enumerates straight Down, which is blocked by the pillar;
++                // without this, the bot can get permanently stuck on a single
++                // block at spawn.
++                foreach (Direction dir in new[] { Direction.East, Direction.West, Direction.North, Direction.South })
++                {
++                    Location dest = Move(location, dir);
++                    Location stepDown = Move(dest, Direction.Down);
++                    if (CanMove(world, location, dir)
++                        && !world.GetBlock(stepDown).Type.IsSolid()
++                        && !world.GetBlock(Move(stepDown, Direction.Up)).Type.IsSolid()
++                        && IsOnGround(world, stepDown)
++                        && (allowUnsafe || IsSafe(world, stepDown)))
++                        availableMoves.Add(stepDown);
++                }
+             }
+             else
+             {
+@@ -71,7 +86,13 @@ namespace MinecraftClient.Mapping
                      if (CanMove(world, location, dir) && IsOnGround(world, Move(location, dir)) &&
                          (allowUnsafe || IsSafe(world, Move(location, dir))))
                          availableMoves.Add(Move(location, dir));
@@ -2999,7 +3060,7 @@ index 0e972e09..6daf8d6d 100644
              }
  
              return availableMoves;
-@@ -185,9 +191,21 @@ namespace MinecraftClient.Mapping
+@@ -185,9 +206,27 @@ namespace MinecraftClient.Mapping
              if (minOffset > maxOffset)
                  throw new ArgumentException("minOffset must be lower or equal to maxOffset", nameof(minOffset));
  
@@ -3013,6 +3074,12 @@ index 0e972e09..6daf8d6d 100644
 +            // the search starts inside the supporting block and thinks the player is
 +            // falling/standing on air (the spawn ruin half-slab desync).
 +            Location startLower = AdjustFeetForPartialBlock(world, start, start.ToFloor());
++            // Some server/client position desyncs leave the player's feet
++            // inside a solid block (e.g. spawn pillar with the 1-block Y
++            // offset). Lift the A* start to the block top instead of rejecting
++            // every path because the start node is solid.
++            if (world.GetBlock(start.ToFloor()).Type.IsSolid())
++                startLower = new Location(startLower.X, start.ToFloor().Y + 1.0, startLower.Z);
 +            // When the server holds the player on the upper half of an edge /
 +            // hole (client feet 319.5-320.0), the floored node is the hole below
 +            // the platform and A* cannot step onto the adjacent platform. Use
@@ -3024,7 +3091,7 @@ index 0e972e09..6daf8d6d 100644
  
              // We always use distance squared so our limits must also be squared.
              minOffset *= minOffset;
-@@ -254,6 +272,16 @@ namespace MinecraftClient.Mapping
+@@ -254,6 +293,16 @@ namespace MinecraftClient.Mapping
              return null;
          }
  
@@ -3041,7 +3108,7 @@ index 0e972e09..6daf8d6d 100644
          /// <summary>
          /// Helper function for CalculatePath(). Backtrack from goal to start to reconstruct a step-by-step path.
          /// </summary>
-@@ -590,7 +618,16 @@ namespace MinecraftClient.Mapping
+@@ -590,7 +639,16 @@ namespace MinecraftClient.Mapping
              {
                  // Move vertical
                  case Direction.Down:
@@ -3059,7 +3126,7 @@ index 0e972e09..6daf8d6d 100644
                  case Direction.Up:
                      bool nextTwoBlocks =
                          !world.GetBlock(Move(Move(location, Direction.Up), Direction.Up)).Type.IsSolid();
-@@ -713,4 +750,4 @@ namespace MinecraftClient.Mapping
+@@ -713,4 +771,4 @@ namespace MinecraftClient.Mapping
              return true;
          }
      }
@@ -3400,7 +3467,7 @@ index 84305e34..6f7eeeaa 100644
      public object ChangeHotbarSlot(int slot)
      {
 diff --git a/MinecraftClient/Protocol/Handlers/Protocol18.cs b/MinecraftClient/Protocol/Handlers/Protocol18.cs
-index e0508513..746ead35 100644
+index e0508513..50460a58 100644
 --- a/MinecraftClient/Protocol/Handlers/Protocol18.cs
 +++ b/MinecraftClient/Protocol/Handlers/Protocol18.cs
 @@ -100,6 +100,11 @@ namespace MinecraftClient.Protocol.Handlers
@@ -3442,21 +3509,23 @@ index e0508513..746ead35 100644
                      }
  
                      break;
-@@ -1623,6 +1630,10 @@ namespace MinecraftClient.Protocol.Handlers
-                 case PacketTypesIn.ChunkData:
-                     if (handler.GetTerrainEnabled())
-                     {
-+                        if (protocolVersion >= MC_1_18_1_Version
-+                            && World.GetDimension().height == 256
-+                            && handler.GetCurrentLocation().Y > 255)
-+                            World.UseModernHeight();
-                         Interlocked.Increment(ref handler.GetWorld().chunkCnt);
-                         Interlocked.Increment(ref handler.GetWorld().chunkLoadNotCompleted);
- 
-@@ -1663,7 +1674,10 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -1663,7 +1670,23 @@ namespace MinecraftClient.Protocol.Handlers
  
                              var dataSize = dataTypes.ReadNextVarInt(packetData); // Size
  
++                            // The login lobby keeps the player around (0.5, 0.5);
++                            // the main world is far away. Use the player position
++                            // rather than Y > 255 or chunk size, because the main
++                            // world can be entered at Y < 256 too, and the login
++                            // chunks are not guaranteed to be tiny.
++                            Location chunkPlayer = handler.GetCurrentLocation();
++                            bool farFromLoginSpawn = Math.Abs(chunkPlayer.X - 0.5) > 1.5
++                                                     || Math.Abs(chunkPlayer.Z - 0.5) > 1.5;
++                            if (protocolVersion >= MC_1_18_1_Version
++                                && World.GetDimension().height == 256
++                                && farFromLoginSpawn)
++                                World.UseModernHeight();
++
 +                            int sectionBytesBefore = packetData.Count;
                              pTerrain.ProcessChunkColumnData(chunkX, chunkZ, verticalStripBitmask, packetData);
 +                            int sectionBytesConsumed = sectionBytesBefore - packetData.Count;
@@ -3464,7 +3533,35 @@ index e0508513..746ead35 100644
                              ProcessChunkBlockEntityData(chunkX, chunkZ, packetData);
                              Interlocked.Decrement(ref handler.GetWorld().chunkLoadNotCompleted);
  
-@@ -4140,31 +4154,41 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -1859,6 +1882,27 @@ namespace MinecraftClient.Protocol.Handlers
+                         handler.OnTradeList(windowId, trades, villagerInfo);
+                     }
+ 
++                    break;
++                case PacketTypesIn.ActionBar:
++                    // 1.17+ sends the text above the hotbar as its own
++                    // "Set Action Bar Text" packet. It is NOT a Title action=2
++                    // packet, so without this case the queue position is lost.
++                    var actionBarMessage = dataTypes.ReadNextChat(packetData);
++                    handler.OnTitle(2, string.Empty, string.Empty, actionBarMessage, -1, -1, -1, actionBarMessage);
++                    break;
++                case PacketTypesIn.SetTitleText:
++                    handler.OnTitle(0, dataTypes.ReadNextChat(packetData), string.Empty, string.Empty, -1, -1, -1, string.Empty);
++                    break;
++                case PacketTypesIn.SetTitleSubTitle:
++                    // The queue position on this server is shown as the small
++                    // text above the hotbar (modern subtitle packet).
++                    handler.OnTitle(1, string.Empty, dataTypes.ReadNextChat(packetData), string.Empty, -1, -1, -1, string.Empty);
++                    break;
++                case PacketTypesIn.SetTitleTime:
++                    int titleFadeIn = dataTypes.ReadNextInt(packetData);
++                    int titleStay = dataTypes.ReadNextInt(packetData);
++                    int titleFadeOut = dataTypes.ReadNextInt(packetData);
++                    handler.OnTitle(3, string.Empty, string.Empty, string.Empty, titleFadeIn, titleStay, titleFadeOut, string.Empty);
+                     break;
+                 case PacketTypesIn.Title:
+                     if (protocolVersion >= MC_1_8_Version)
+@@ -4140,31 +4184,41 @@ namespace MinecraftClient.Protocol.Handlers
              if (protocolVersion < MC_1_17_Version || packetData.Count == 0)
                  return;
  
@@ -3525,7 +3622,7 @@ index e0508513..746ead35 100644
              }
          }
  
-@@ -5312,6 +5336,9 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -5312,6 +5366,9 @@ namespace MinecraftClient.Protocol.Handlers
          {
              try
              {
@@ -3535,7 +3632,7 @@ index e0508513..746ead35 100644
                  List<byte> fields = new();
                  fields.AddRange(DataTypes.GetVarInt(PlayerEntityID));
                  fields.AddRange(DataTypes.GetVarInt(ActionID));
-@@ -5499,6 +5526,15 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -5499,6 +5556,15 @@ namespace MinecraftClient.Protocol.Handlers
                  {
                      PacketTypesOut packetType;
                      byte[] payload;
