@@ -3255,7 +3255,7 @@ index 84305e34..6f7eeeaa 100644
      public object ChangeHotbarSlot(int slot)
      {
 diff --git a/MinecraftClient/Protocol/Handlers/Protocol18.cs b/MinecraftClient/Protocol/Handlers/Protocol18.cs
-index e0508513..848128ec 100644
+index e0508513..058f0b68 100644
 --- a/MinecraftClient/Protocol/Handlers/Protocol18.cs
 +++ b/MinecraftClient/Protocol/Handlers/Protocol18.cs
 @@ -100,6 +100,11 @@ namespace MinecraftClient.Protocol.Handlers
@@ -3288,7 +3288,68 @@ index e0508513..848128ec 100644
                      }
  
                      break;
-@@ -5312,6 +5317,9 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -4140,31 +4145,41 @@ namespace MinecraftClient.Protocol.Handlers
+             if (protocolVersion < MC_1_17_Version || packetData.Count == 0)
+                 return;
+ 
+-            int blockEntityCount = dataTypes.ReadNextVarInt(packetData);
+-            for (int i = 0; i < blockEntityCount; i++)
++            try
+             {
+-                if (protocolVersion < MC_1_18_1_Version)
++                int blockEntityCount = dataTypes.ReadNextVarInt(packetData);
++                for (int i = 0; i < blockEntityCount; i++)
+                 {
+-                    Dictionary<string, object>? blockEntityNbt = dataTypes.ReadNextNbt(packetData);
+-                    if (blockEntityNbt.TryGetValue("x", out var nbtX)
+-                        && blockEntityNbt.TryGetValue("y", out var nbtY)
+-                        && blockEntityNbt.TryGetValue("z", out var nbtZ))
++                    if (protocolVersion < MC_1_18_1_Version)
+                     {
+-                        handler.OnBlockEntityData(
+-                            new Location(Convert.ToInt32(nbtX), Convert.ToInt32(nbtY), Convert.ToInt32(nbtZ)),
+-                            blockEntityNbt);
++                        Dictionary<string, object>? blockEntityNbt = dataTypes.ReadNextNbt(packetData);
++                        if (blockEntityNbt.TryGetValue("x", out var nbtX)
++                            && blockEntityNbt.TryGetValue("y", out var nbtY)
++                            && blockEntityNbt.TryGetValue("z", out var nbtZ))
++                        {
++                            handler.OnBlockEntityData(
++                                new Location(Convert.ToInt32(nbtX), Convert.ToInt32(nbtY), Convert.ToInt32(nbtZ)),
++                                blockEntityNbt);
++                        }
++
++                        continue;
+                     }
+ 
+-                    continue;
++                    int packedXZ = dataTypes.ReadNextByte(packetData);
++                    int y = dataTypes.ReadNextShort(packetData);
++                    dataTypes.ReadNextVarInt(packetData); // Block entity type registry id
++                    Dictionary<string, object>? nbt = dataTypes.ReadNextNbt(packetData);
++                    int blockX = chunkX * Chunk.SizeX + ((packedXZ >> 4) & 0x0F);
++                    int blockZ = chunkZ * Chunk.SizeZ + (packedXZ & 0x0F);
++                    handler.OnBlockEntityData(new Location(blockX, y, blockZ), nbt);
+                 }
+-
+-                int packedXZ = dataTypes.ReadNextByte(packetData);
+-                int y = dataTypes.ReadNextShort(packetData);
+-                dataTypes.ReadNextVarInt(packetData); // Block entity type registry id
+-                Dictionary<string, object>? nbt = dataTypes.ReadNextNbt(packetData);
+-                int blockX = chunkX * Chunk.SizeX + ((packedXZ >> 4) & 0x0F);
+-                int blockZ = chunkZ * Chunk.SizeZ + (packedXZ & 0x0F);
+-                handler.OnBlockEntityData(new Location(blockX, y, blockZ), nbt);
++            }
++            catch (Exception ex)
++            {
++                // Chunk sections were already decoded before this tail section.
++                // A malformed/newer block-entity tail must not abort the whole
++                // client; ignoring tail metadata is safer than crashing.
++                log.Debug($"Failed to decode chunk block entities at ({chunkX},{chunkZ}): {ex.Message}");
+             }
+         }
+ 
+@@ -5312,6 +5327,9 @@ namespace MinecraftClient.Protocol.Handlers
          {
              try
              {
@@ -3298,7 +3359,7 @@ index e0508513..848128ec 100644
                  List<byte> fields = new();
                  fields.AddRange(DataTypes.GetVarInt(PlayerEntityID));
                  fields.AddRange(DataTypes.GetVarInt(ActionID));
-@@ -5499,6 +5507,15 @@ namespace MinecraftClient.Protocol.Handlers
+@@ -5499,6 +5517,15 @@ namespace MinecraftClient.Protocol.Handlers
                  {
                      PacketTypesOut packetType;
                      byte[] payload;
