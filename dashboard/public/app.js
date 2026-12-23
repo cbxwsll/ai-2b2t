@@ -337,7 +337,7 @@ function buildPane(view) {
   const canvas = el('canvas');
   const legend = el('div', 'map-legend');
   legend.innerHTML = '<span><i class="swatch bot"></i>机器人</span><span><i class="swatch player"></i>玩家</span><span><i class="swatch waypoint"></i>地标</span><span><i class="swatch base"></i>基地</span><span><i class="swatch trail"></i>轨迹</span>';
-  const cursor = el('div', 'map-cursor mono', ' ');
+  const cursor = el('div', 'map-cursor mono', '');
   wrap.append(canvas, legend, cursor);
   pane.append(head, wrap);
   $('mapViews').appendChild(pane);
@@ -379,7 +379,7 @@ function buildPane(view) {
     const wz = view.view.cz + (py - rect.height / 2) / view.view.scale;
     view.cursorEl.textContent = `光标 ${Math.round(wx)}, ${Math.round(wz)}`;
   });
-  canvas.addEventListener('mouseleave', () => { view.cursorEl.textContent = ' '; });
+  canvas.addEventListener('mouseleave', () => { view.cursorEl.textContent = ''; });
   window.addEventListener('mouseup', () => { view.drag = null; });
   new ResizeObserver(() => drawView(view)).observe(canvas);
 }
@@ -636,10 +636,6 @@ function drawView(view) {
     ctx.fillText('机器人', px + 11, py - 7);
   }
 
-  ctx.font = '11px ui-monospace, Consolas, monospace';
-  ctx.fillStyle = '#6b7f9f';
-  ctx.textBaseline = 'bottom';
-  ctx.fillText(`X ${Math.round(view.view.cx)}  Z ${Math.round(view.view.cz)}  ·  ${scale.toFixed(1)} px/格`, 8, H - 8);
   ctx.textBaseline = 'alphabetic';
 }
 
