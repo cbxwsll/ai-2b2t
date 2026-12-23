@@ -13,6 +13,7 @@ This directory contains the changes required on top of upstream
 git clone https://github.com/MCCTeam/Minecraft-Console-Client.git
 cd Minecraft-Console-Client
 git checkout f2d75155e3df703b61ca5bf6c72b9ebd79c5ae74
+git submodule update --init --recursive
 git apply --binary /path/to/ai-2b2t/patches/minecraft-console-client/mcc-ai2b2t.patch
 ```
 
@@ -38,7 +39,7 @@ The patch adds:
 ```bash
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 dotnet publish MinecraftClient/MinecraftClient.csproj -c Release -r win-x64 \
-  --self-contained true --no-restore \
+  --self-contained true \
   -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=true \
   -o out-win-x64
 ```
