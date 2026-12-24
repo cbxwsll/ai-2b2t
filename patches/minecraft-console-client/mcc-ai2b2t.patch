@@ -2924,7 +2924,7 @@ index 00000000..9a8bd644
 +}
 +}
 diff --git a/MinecraftClient/Mapping/Dimension.cs b/MinecraftClient/Mapping/Dimension.cs
-index f9e8380f..22b60bfa 100644
+index f9e8380f..f3b11249 100644
 --- a/MinecraftClient/Mapping/Dimension.cs
 +++ b/MinecraftClient/Mapping/Dimension.cs
 @@ -1,4 +1,4 @@
@@ -2960,7 +2960,7 @@ index f9e8380f..22b60bfa 100644
  
          /// <summary>
          /// The multiplier applied to coordinates when traveling to the dimension.
-@@ -187,6 +187,29 @@ namespace MinecraftClient.Mapping
+@@ -187,6 +187,33 @@ namespace MinecraftClient.Mapping
                  ultrawarm = Convert.ToBoolean(nbt["ultrawarm"]);
              if (nbt.ContainsKey("has_ceiling"))
                  hasCeiling = Convert.ToBoolean(nbt["has_ceiling"]);
@@ -2978,10 +2978,14 @@ index f9e8380f..22b60bfa 100644
 +        {
 +            if (Name is "minecraft:overworld" or "minecraft:the_nether" or "minecraft:the_end")
 +            {
-+                // This server's 1.21.10 world is offset by one block from the
-+                // vanilla -64 base (roof blocks at 319 are sent as section 23
-+                // local Y=14). Using -63 maps them back to the real Y.
-+                minY = -63;
++                // Use the vanilla 1.18+ base (-64). The old -63 base shifted
++                // every GetBlock(x, y, z) one block UP relative to the
++                // server's coordinates (e.g. feet at y=320 read obsidian
++                // instead of the air above the y=319 floor), which made
++                // Baritone plan one block above the player. Keep the block
++                // map aligned with the server Y; do not compensate by moving
++                // the player.
++                minY = -64;
 +                height = 384;
 +                maxY = minY + height;
 +                if (logicalHeight < 384)
@@ -2991,7 +2995,7 @@ index f9e8380f..22b60bfa 100644
      }
  }
 diff --git a/MinecraftClient/Mapping/Location.cs b/MinecraftClient/Mapping/Location.cs
-index abfda749..cf2e7164 100644
+index abfda749..7b968c82 100644
 --- a/MinecraftClient/Mapping/Location.cs
 +++ b/MinecraftClient/Mapping/Location.cs
 @@ -1,4 +1,4 @@
@@ -3000,14 +3004,13 @@ index abfda749..cf2e7164 100644
  using System.Globalization;
  using System.Runtime.CompilerServices;
  
-@@ -255,7 +255,11 @@ namespace MinecraftClient.Mapping
+@@ -255,7 +255,10 @@ namespace MinecraftClient.Mapping
          {
              get
              {
 -                return ((int)Math.Floor(Y) % Chunk.SizeY + Chunk.SizeY) % Chunk.SizeY;
-+                // Y is relative to the dimension's minY for section indexing.
-+                // Using absolute Y % 16 silently misplaces every block when a
-+                // server uses a non-16-aligned base (this server: -63, offset 1).
++                // Y is relative to the dimension's minY (-64) for section
++                // indexing, so GetBlock(x, y, z) reads the block at server Y.
 +                int rel = (int)Math.Floor(Y - World.GetDimension().minY);
 +                return (rel % Chunk.SizeY + Chunk.SizeY) % Chunk.SizeY;
              }
@@ -3219,7 +3222,7 @@ index 832bf5d0..dc19dfd6 100644
              if (loadCompleted)
                  chunkColumn.FullyLoaded = true;
 diff --git a/MinecraftClient/McClient.cs b/MinecraftClient/McClient.cs
-index 971449f2..4e8db88f 100644
+index 971449f2..a4f0490e 100644
 --- a/MinecraftClient/McClient.cs
 +++ b/MinecraftClient/McClient.cs
 @@ -1,3 +1,6 @@
@@ -3261,7 +3264,7 @@ index 971449f2..4e8db88f 100644
              if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MCC_FILE_INPUT")))
                  BotLoad(new FileInputBot());
          }
-@@ -697,36 +711,62 @@ namespace MinecraftClient
+@@ -697,36 +711,58 @@ namespace MinecraftClient
                          physicsInitialized = true;
                      }
  
@@ -3275,18 +3278,14 @@ index 971449f2..4e8db88f 100644
 +                    ChunkColumn? currentChunk = world.GetChunkColumn(location);
 +                    if (currentChunk is not null && currentChunk.FullyLoaded)
 +                    {
-+                        // Server/client Y desync at spawn can put the reported
-+                        // feet inside a solid block (e.g. feet y=320 while
-+                        // world_block_at(320) is obsidian). Lift the player to
-+                        // the top of that block so Baritone's start node,
-+                        // support block and the executor's reached checks all
-+                        // agree.
-+                        for (int unstick = 0; unstick < 3 && world.GetBlock(location).Type.IsSolid(); unstick++)
-+                        {
-+                            double liftedY = Math.Floor(location.Y) + 1.0;
-+                            location = new Location(location.X, liftedY, location.Z);
-+                            playerPhysics.SetPosition(location.X, liftedY, location.Z);
-+                        }
++                        // NOTE: do NOT lift the player when the block at the
++                        // reported feet looks solid. The client block map is
++                        // shifted +1 in Y at spawn, so lifting here made the
++                        // client fight the server's authoritative position
++                        // (the server kept putting the player back, the physics
++                        // kept lifting, and every step rubber-banded). Keep the
++                        // server position for movement; the block-map offset
++                        // belongs in the world adapter.
 +
 +                        // Navigate pathfinding: set input based on current path
 +                        UpdatePathfindingInput();
@@ -3346,7 +3345,7 @@ index 971449f2..4e8db88f 100644
                  }
              }
  
-@@ -1794,6 +1834,12 @@ namespace MinecraftClient
+@@ -1794,6 +1830,12 @@ namespace MinecraftClient
                  }
                  else
                  {
@@ -3359,7 +3358,7 @@ index 971449f2..4e8db88f 100644
                      pathTarget = null;
                      path = Movement.CalculatePath(world, location, goal, allowUnsafe, maxOffset, minOffset, timeout ?? TimeSpan.FromSeconds(5));
                      return path is not null;
-@@ -3096,6 +3142,20 @@ namespace MinecraftClient
+@@ -3096,6 +3138,20 @@ namespace MinecraftClient
          /// <summary>
          /// Attempt to dig a block at the specified location
          /// </summary>
@@ -3380,7 +3379,7 @@ index 971449f2..4e8db88f 100644
          /// <param name="location">Location of block to dig</param>
          /// <param name="swingArms">Also perform the "arm swing" animation</param>
          /// <param name="lookAtBlock">Also look at the block before digging</param>
-@@ -3558,8 +3618,32 @@ namespace MinecraftClient
+@@ -3558,8 +3614,32 @@ namespace MinecraftClient
          /// Drive the physics engine input based on the current A* path.
          /// Converts discrete waypoint pathfinding into continuous movement input.
          /// </summary>
@@ -3413,7 +3412,7 @@ index 971449f2..4e8db88f 100644
              physicsInput.Reset();
  
              // Still heading toward a target (even if path queue is empty)
-@@ -3611,7 +3695,8 @@ namespace MinecraftClient
+@@ -3611,7 +3691,8 @@ namespace MinecraftClient
          {
              double dx = target.X - location.X;
              double dz = target.Z - location.Z;
@@ -3423,7 +3422,7 @@ index 971449f2..4e8db88f 100644
              double distSqr = dx * dx + dz * dz;
  
              if (distSqr < 0.01) return; // Close enough horizontally
-@@ -3624,8 +3709,11 @@ namespace MinecraftClient
+@@ -3624,8 +3705,11 @@ namespace MinecraftClient
  
              physicsInput.Forward = true;
  
@@ -3437,7 +3436,7 @@ index 971449f2..4e8db88f 100644
                  physicsInput.Jump = true;
  
              // Map MovementSpeed setting: 1=sneak, 2-4=walk, 5=sprint
-@@ -3635,6 +3723,30 @@ namespace MinecraftClient
+@@ -3635,6 +3719,30 @@ namespace MinecraftClient
                  physicsInput.Sneak = true;
          }
  
@@ -3468,7 +3467,7 @@ index 971449f2..4e8db88f 100644
          /// <summary>
          /// Check if the client is currently processing a Movement.
          /// </summary>
-@@ -4167,6 +4279,17 @@ namespace MinecraftClient
+@@ -4167,6 +4275,17 @@ namespace MinecraftClient
              DispatchBotEvent(bot => bot.OnKilled(entities[killerEntityId], chatMessage));
          }
  
