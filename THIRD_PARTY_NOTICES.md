@@ -13,7 +13,7 @@
 ## Baritone
 
 - Project: https://github.com/MeteorDevelopment/baritone
-- Branch/commit vendored under `vendor/baritone/`: `1.21.11` / `048a403de15e127ad719cb3fb2ac8e2e317ff2c3`
+- Branch/commit archived as `vendor/baritone-1.21.11.tar.gz`: `1.21.11` / `048a403de15e127ad719cb3fb2ac8e2e317ff2c3`
 - License: GNU Lesser General Public License v3.0 (LGPL-3.0) with the
   Baritone anime exception; see `vendor/baritone/LICENSE`.
 - The C# port under `baritone-port/` is derived from the Baritone source and

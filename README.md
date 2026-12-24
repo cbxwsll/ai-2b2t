@@ -10,7 +10,7 @@
 
 本版本把 Baritone 1.21.11 的源码接入仓库，并开始做独立于 MCC 寻路的 C# 移植：
 
-- `vendor/baritone/`：Baritone 1.21.11 原始源码（MeteorDevelopment/baritone，commit `048a403d`，LGPL-3.0，见 `THIRD_PARTY_NOTICES.md`）。
+- `vendor/baritone-1.21.11.tar.gz`：Baritone 1.21.11 原始源码归档（MeteorDevelopment/baritone，commit `048a403d`，LGPL-3.0；解压后见 `vendor/baritone/`，见 `THIRD_PARTY_NOTICES.md`）。
 - `baritone-port/`：逐类移植的 C# 版本；已移植 goals、PathNode/BinaryHeapOpenSet、BlockState/CalculationContext/MovementHelper、MovementTraverse/Ascend/Descend/Fall/Downward/Pillar 的 cost、Path/CutoffPath、AbstractNodeCostSearch、AStarPathFinder，以及合成世界的 A* 测试。
 - MCC 侧新增 `MccBaritoneWorld` 适配和 MCP 工具：
   - `mcc_baritone_plan`：用移植的 Baritone A* 在实时世界规划并返回路径；
@@ -34,7 +34,7 @@ DSH 插件 (plugin/) ── HTTP ── 云端 hub (cloud/) ── WebSocket ─
 | `dashboard/` | 本地只读网页（默认 `127.0.0.1:8899`）：实时状态 + 可视化地图 |
 | `patches/minecraft-console-client/` | 对上游 MCC 的补丁 + 新增 bot（`Ai2b2t.cs`）；MCC 本体不在此仓库 |
 | `baritone-port/` | 独立的 Baritone C# 移植（原版逻辑；与 MCC 寻路分开） |
-| `vendor/baritone/` | Baritone 1.21.11 原始源码（LGPL-3.0） |
+| `vendor/baritone-1.21.11.tar.gz` | Baritone 1.21.11 原始源码归档（LGPL-3.0） |
 | `scripts/` | runner 启停、Xaero 地标导入 |
 | `contract/protocol.md` | 插件 ↔ hub ↔ runner 的线协议与数据模型 |
 | `config/`、`examples/` | 配置样例（不含真实密钥） |
