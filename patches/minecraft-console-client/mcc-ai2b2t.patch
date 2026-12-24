@@ -3014,7 +3014,7 @@ index abfda749..cf2e7164 100644
          }
  
 diff --git a/MinecraftClient/Mapping/Movement.cs b/MinecraftClient/Mapping/Movement.cs
-index 0e972e09..a970896f 100644
+index 0e972e09..873f7609 100644
 --- a/MinecraftClient/Mapping/Movement.cs
 +++ b/MinecraftClient/Mapping/Movement.cs
 @@ -1,4 +1,4 @@
@@ -3023,29 +3023,70 @@ index 0e972e09..a970896f 100644
  using System.Collections.Generic;
  using System.Threading;
  using System.Threading.Tasks;
-@@ -64,6 +64,21 @@ namespace MinecraftClient.Mapping
+@@ -64,6 +64,62 @@ namespace MinecraftClient.Mapping
                      if (CanMove(world, location, dir) && (allowUnsafe || IsSafe(world, dest)))
                          availableMoves.Add(dest);
                  }
-+                // Step off a 1x1 pillar/ledge onto the floor below. A* only
-+                // enumerates straight Down, which is blocked by the pillar;
-+                // without this, the bot can get permanently stuck on a single
-+                // block at spawn.
++                // Baritone-style ascend / descend / fall moves. MCC's native
++                // A* only had straight Up/Down and a 1-block step-off, so it
++                // could not jump onto a 1-block ledge or drop into a portal
++                // hole below the spawn platform.
 +                foreach (Direction dir in new[] { Direction.East, Direction.West, Direction.North, Direction.South })
 +                {
-+                    Location dest = Move(location, dir);
-+                    Location stepDown = Move(dest, Direction.Down);
-+                    if (CanMove(world, location, dir)
-+                        && !world.GetBlock(stepDown).Type.IsSolid()
-+                        && !world.GetBlock(Move(stepDown, Direction.Up)).Type.IsSolid()
-+                        && IsOnGround(world, stepDown)
-+                        && (allowUnsafe || IsSafe(world, stepDown)))
-+                        availableMoves.Add(stepDown);
++                    Location horiz = Move(location, dir);
++
++                    // Jump up one block and step onto it.
++                    Location upDest = Move(horiz, Direction.Up);
++                    bool stepBlock = world.GetBlock(horiz).Type.IsSolid();
++                    bool currentHeadClear = !world.GetBlock(Move(location, Direction.Up)).Type.IsSolid()
++                                            && !world.GetBlock(Move(location, Direction.Up, 2)).Type.IsSolid();
++                    bool upHeadClear = !world.GetBlock(upDest).Type.IsSolid()
++                                       && !world.GetBlock(Move(upDest, Direction.Up)).Type.IsSolid();
++                    if (stepBlock && currentHeadClear && upHeadClear
++                        && (allowUnsafe || IsSafe(world, upDest)))
++                        availableMoves.Add(upDest);
++
++                    // Walk off the edge and drop/fall. With allowUnsafe we
++                    // accept the fall damage; without it only safe 1-3 block
++                    // drops are added. Portal blocks count as passable, and a
++                    // solid frame up to 3 blocks below the target gives the
++                    // fall a valid landing.
++                    int maxDrop = allowUnsafe ? 10 : 3;
++                    for (int drop = 1; drop <= maxDrop; drop++)
++                    {
++                        Location dest = Move(horiz, Direction.Down, drop);
++                        bool columnClear = true;
++                        for (int k = 0; k < drop; k++)
++                        {
++                            Location probe = new Location(horiz.X, location.Y - k, horiz.Z);
++                            if (world.GetBlock(probe).Type.IsSolid())
++                            {
++                                columnClear = false;
++                                break;
++                            }
++                        }
++                        if (!columnClear)
++                            break;
++                        if (world.GetBlock(dest).Type.IsSolid()
++                            || world.GetBlock(Move(dest, Direction.Up)).Type.IsSolid())
++                            continue;
++                        bool hasLanding = false;
++                        for (int k = 1; k <= 3; k++)
++                        {
++                            if (world.GetBlock(Move(dest, Direction.Down, k)).Type.IsSolid())
++                            {
++                                hasLanding = true;
++                                break;
++                            }
++                        }
++                        if (hasLanding && (allowUnsafe || IsSafe(world, dest)))
++                            availableMoves.Add(dest);
++                    }
 +                }
              }
              else
              {
-@@ -71,7 +86,13 @@ namespace MinecraftClient.Mapping
+@@ -71,7 +127,13 @@ namespace MinecraftClient.Mapping
                      if (CanMove(world, location, dir) && IsOnGround(world, Move(location, dir)) &&
                          (allowUnsafe || IsSafe(world, Move(location, dir))))
                          availableMoves.Add(Move(location, dir));
@@ -3060,7 +3101,7 @@ index 0e972e09..a970896f 100644
              }
  
              return availableMoves;
-@@ -185,9 +206,27 @@ namespace MinecraftClient.Mapping
+@@ -185,9 +247,27 @@ namespace MinecraftClient.Mapping
              if (minOffset > maxOffset)
                  throw new ArgumentException("minOffset must be lower or equal to maxOffset", nameof(minOffset));
  
@@ -3091,7 +3132,7 @@ index 0e972e09..a970896f 100644
  
              // We always use distance squared so our limits must also be squared.
              minOffset *= minOffset;
-@@ -254,6 +293,16 @@ namespace MinecraftClient.Mapping
+@@ -254,6 +334,16 @@ namespace MinecraftClient.Mapping
              return null;
          }
  
@@ -3108,7 +3149,7 @@ index 0e972e09..a970896f 100644
          /// <summary>
          /// Helper function for CalculatePath(). Backtrack from goal to start to reconstruct a step-by-step path.
          /// </summary>
-@@ -590,7 +639,16 @@ namespace MinecraftClient.Mapping
+@@ -590,7 +680,16 @@ namespace MinecraftClient.Mapping
              {
                  // Move vertical
                  case Direction.Down:
@@ -3126,7 +3167,7 @@ index 0e972e09..a970896f 100644
                  case Direction.Up:
                      bool nextTwoBlocks =
                          !world.GetBlock(Move(Move(location, Direction.Up), Direction.Up)).Type.IsSolid();
-@@ -713,4 +771,4 @@ namespace MinecraftClient.Mapping
+@@ -713,4 +812,4 @@ namespace MinecraftClient.Mapping
              return true;
          }
      }
@@ -3178,7 +3219,7 @@ index 832bf5d0..dc19dfd6 100644
              if (loadCompleted)
                  chunkColumn.FullyLoaded = true;
 diff --git a/MinecraftClient/McClient.cs b/MinecraftClient/McClient.cs
-index 971449f2..cb0a6e60 100644
+index 971449f2..6a710249 100644
 --- a/MinecraftClient/McClient.cs
 +++ b/MinecraftClient/McClient.cs
 @@ -1,3 +1,6 @@
@@ -3188,7 +3229,23 @@ index 971449f2..cb0a6e60 100644
  using System;
  using System.Collections.Generic;
  using System.Linq;
-@@ -610,6 +613,7 @@ namespace MinecraftClient
+@@ -81,6 +84,15 @@ namespace MinecraftClient
+         private float playerPitch;
+         private readonly PlayerPhysics playerPhysics = new();
+         private readonly MovementInput physicsInput = new();
++
++        // Independent navigator input. When enabled, MCC's own A* path
++        // following is bypassed and these raw inputs are applied directly.
++        private volatile bool manualInputEnabled;
++        private volatile bool manualForward;
++        private volatile bool manualJump;
++        private volatile bool manualSprint;
++        private volatile bool manualSneak;
++        private volatile float manualYaw;
+         private bool physicsInitialized = false;
+         private Location? pathTarget; // Current waypoint for physics-driven pathfinding
+         public enum MovementType { Sneak, Walk, Sprint }
+@@ -610,6 +622,7 @@ namespace MinecraftClient
              if (Config.ChatBot.HangmanGame.Enabled) { BotLoad(new HangmanGame()); }
              if (Config.ChatBot.Mailer.Enabled) { BotLoad(new Mailer()); }
              if (Config.ChatBot.Map.Enabled) { BotLoad(new Map()); }
@@ -3196,7 +3253,7 @@ index 971449f2..cb0a6e60 100644
              if (Config.ChatBot.PlayerListLogger.Enabled) { BotLoad(new PlayerListLogger()); }
              if (Config.ChatBot.RemoteControl.Enabled) { BotLoad(new RemoteControl()); }
              if (Config.ChatBot.ReplayCapture.Enabled) { BotLoad(new ReplayCapture()); }
-@@ -618,6 +622,7 @@ namespace MinecraftClient
+@@ -618,6 +631,7 @@ namespace MinecraftClient
              if (Config.ChatBot.ItemsCollector.Enabled) { BotLoad(new ItemsCollector()); }
              if (Config.ChatBot.DiscordRpc.Enabled) { BotLoad(new DiscordRpc()); }
              if (Config.ChatBot.McpServer.Enabled) { BotLoad(new McpServer()); }
@@ -3204,7 +3261,7 @@ index 971449f2..cb0a6e60 100644
              if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MCC_FILE_INPUT")))
                  BotLoad(new FileInputBot());
          }
-@@ -697,36 +702,49 @@ namespace MinecraftClient
+@@ -697,36 +711,49 @@ namespace MinecraftClient
                          physicsInitialized = true;
                      }
  
@@ -3276,7 +3333,7 @@ index 971449f2..cb0a6e60 100644
                  }
              }
  
-@@ -1794,6 +1812,12 @@ namespace MinecraftClient
+@@ -1794,6 +1821,12 @@ namespace MinecraftClient
                  }
                  else
                  {
@@ -3289,7 +3346,7 @@ index 971449f2..cb0a6e60 100644
                      pathTarget = null;
                      path = Movement.CalculatePath(world, location, goal, allowUnsafe, maxOffset, minOffset, timeout ?? TimeSpan.FromSeconds(5));
                      return path is not null;
-@@ -3096,6 +3120,20 @@ namespace MinecraftClient
+@@ -3096,6 +3129,20 @@ namespace MinecraftClient
          /// <summary>
          /// Attempt to dig a block at the specified location
          /// </summary>
@@ -3310,7 +3367,40 @@ index 971449f2..cb0a6e60 100644
          /// <param name="location">Location of block to dig</param>
          /// <param name="swingArms">Also perform the "arm swing" animation</param>
          /// <param name="lookAtBlock">Also look at the block before digging</param>
-@@ -3611,7 +3649,8 @@ namespace MinecraftClient
+@@ -3558,8 +3605,32 @@ namespace MinecraftClient
+         /// Drive the physics engine input based on the current A* path.
+         /// Converts discrete waypoint pathfinding into continuous movement input.
+         /// </summary>
++        public void SetManualInput(bool enabled, bool forward, bool jump, bool sprint, bool sneak, float yaw)
++        {
++            manualForward = forward;
++            manualJump = jump;
++            manualSprint = sprint;
++            manualSneak = sneak;
++            manualYaw = yaw;
++            manualInputEnabled = enabled;
++        }
++
++        public bool IsManualInputEnabled => manualInputEnabled;
++
+         private void UpdatePathfindingInput()
+         {
++            if (manualInputEnabled)
++            {
++                physicsInput.Reset();
++                physicsInput.Forward = manualForward;
++                physicsInput.Jump = manualJump;
++                physicsInput.Sprint = manualSprint;
++                physicsInput.Sneak = manualSneak;
++                playerPhysics.Yaw = manualYaw;
++                playerYaw = manualYaw;
++                return;
++            }
++
+             physicsInput.Reset();
+ 
+             // Still heading toward a target (even if path queue is empty)
+@@ -3611,7 +3682,8 @@ namespace MinecraftClient
          {
              double dx = target.X - location.X;
              double dz = target.Z - location.Z;
@@ -3320,7 +3410,7 @@ index 971449f2..cb0a6e60 100644
              double distSqr = dx * dx + dz * dz;
  
              if (distSqr < 0.01) return; // Close enough horizontally
-@@ -3624,8 +3663,11 @@ namespace MinecraftClient
+@@ -3624,8 +3696,11 @@ namespace MinecraftClient
  
              physicsInput.Forward = true;
  
@@ -3334,7 +3424,7 @@ index 971449f2..cb0a6e60 100644
                  physicsInput.Jump = true;
  
              // Map MovementSpeed setting: 1=sneak, 2-4=walk, 5=sprint
-@@ -3635,6 +3677,30 @@ namespace MinecraftClient
+@@ -3635,6 +3710,30 @@ namespace MinecraftClient
                  physicsInput.Sneak = true;
          }
  
@@ -3365,7 +3455,7 @@ index 971449f2..cb0a6e60 100644
          /// <summary>
          /// Check if the client is currently processing a Movement.
          /// </summary>
-@@ -4167,6 +4233,17 @@ namespace MinecraftClient
+@@ -4167,6 +4266,17 @@ namespace MinecraftClient
              DispatchBotEvent(bot => bot.OnKilled(entities[killerEntityId], chatMessage));
          }
  
@@ -3384,7 +3474,7 @@ index 971449f2..cb0a6e60 100644
          /// Called when a plugin channel message was sent from the server.
          /// </summary>
 diff --git a/MinecraftClient/Mcp/IMccMcpCapabilities.cs b/MinecraftClient/Mcp/IMccMcpCapabilities.cs
-index 055fb561..9bcf0fc4 100644
+index 055fb561..7c74b518 100644
 --- a/MinecraftClient/Mcp/IMccMcpCapabilities.cs
 +++ b/MinecraftClient/Mcp/IMccMcpCapabilities.cs
 @@ -28,6 +28,7 @@ public interface IMccMcpCapabilities
@@ -3395,11 +3485,49 @@ index 055fb561..9bcf0fc4 100644
      MccMcpResult UseItemOnHand();
      MccMcpResult ChangeHotbarSlot(int slot);
      MccMcpResult SelectHotbarItem(string itemType, bool preferLowestSlot);
+@@ -43,6 +44,9 @@ public interface IMccMcpCapabilities
+     MccMcpResult FindNearestEntity(string? typeFilter, string? nameFilter, double radius, bool includePlayers);
+     MccMcpResult CanReachPosition(double x, double y, double z, bool allowUnsafe, int maxOffset, int minOffset, int timeoutMs);
+     MccMcpResult MoveTo(double x, double y, double z, bool allowUnsafe, bool allowDirectTeleport, int maxOffset, int minOffset, int timeoutMs);
++    MccMcpResult BaritoneGoto(double x, double y, double z, bool allowUnsafe, int timeoutMs);
++    MccMcpResult BaritonePlan(double x, double y, double z, string? goalType, bool allowBreak, int timeoutMs);
++    MccMcpResult BaritoneExecute(double x, double y, double z, string? goalType, bool allowBreak, int timeoutMs);
+     MccMcpResult MoveToPlayer(string playerName, bool allowUnsafe, bool allowDirectTeleport, int maxOffset, int minOffset, int timeoutMs);
+     MccMcpResult LookAt(double x, double y, double z);
+     MccMcpResult LookDirection(string direction);
 diff --git a/MinecraftClient/Mcp/MccMcpCapabilities.cs b/MinecraftClient/Mcp/MccMcpCapabilities.cs
-index a0fd4310..e65c3ab0 100644
+index a0fd4310..b23eb074 100644
 --- a/MinecraftClient/Mcp/MccMcpCapabilities.cs
 +++ b/MinecraftClient/Mcp/MccMcpCapabilities.cs
-@@ -29,7 +29,10 @@ public sealed class MccMcpCapabilities : IMccMcpCapabilities
+@@ -4,12 +4,16 @@ using System.Globalization;
+ using System.Linq;
+ using System.Threading;
+ using System.Threading.Tasks;
++using Baritone;
++using Baritone.Goals;
++using Baritone.Pathing;
+ using MinecraftClient.CommandHandler;
+ using MinecraftClient.Inventory;
+ using MinecraftClient.Mapping;
+ using MinecraftClient.Protocol;
+ using MinecraftClient.Protocol.Message;
+ using MinecraftClient.Scripting;
++using Movement = MinecraftClient.Mapping.Movement;
+ 
+ namespace MinecraftClient.Mcp;
+ 
+@@ -20,7 +24,9 @@ public sealed class MccMcpCapabilities : IMccMcpCapabilities
+     private const int CoordinateRoundingPrecision = 2;
+     private const double SelfEntityDistanceThreshold = 0.2;
+     private const int MaxBlockScanRadius = 12;
+-    private const int MaxBlockFindRadius = 32;
++    // Large enough to locate the nearest nether portal(s) around spawn in one
++    // call; the search only touches loaded terrain.
++    private const int MaxBlockFindRadius = 160;
+     private const double MaxRaycastDistance = 128.0;
+     private const double DigReachDistance = 5.0;
+     private const double DigReachDistanceSquared = DigReachDistance * DigReachDistance;
+@@ -29,7 +35,10 @@ public sealed class MccMcpCapabilities : IMccMcpCapabilities
      private const int MaxPathQueryTimeoutMs = 15000;
      private const int DefaultArrivalWaitMs = 3500;
      private const int MinArrivalWaitMs = 250;
@@ -3411,7 +3539,7 @@ index a0fd4310..e65c3ab0 100644
      private const double DefaultArrivalTolerance = 1.5;
      private const int ArrivalPollIntervalMs = 125;
      private const int MaxBlockVerifyWaitMs = 12000;
-@@ -801,6 +804,17 @@ public sealed class MccMcpCapabilities : IMccMcpCapabilities
+@@ -801,6 +810,17 @@ public sealed class MccMcpCapabilities : IMccMcpCapabilities
              : MccMcpResult.Fail("action_failed", data: resultData);
      }
  
@@ -3429,7 +3557,325 @@ index a0fd4310..e65c3ab0 100644
      public MccMcpResult UseItemOnHand()
      {
          if (!IsCategoryEnabled(t => t.Movement))
-@@ -1304,6 +1318,19 @@ public sealed class MccMcpCapabilities : IMccMcpCapabilities
+@@ -1279,6 +1299,317 @@ public sealed class MccMcpCapabilities : IMccMcpCapabilities
+         return ToMcpResult(game.FindNearestEntity(typeFilter, nameFilter, radius, includePlayers));
+     }
+ 
++    public MccMcpResult BaritonePlan(double x, double y, double z, string? goalType, bool allowBreak, int timeoutMs)
++    {
++        if (!IsCategoryEnabled(t => t.Movement))
++            return MccMcpResult.Fail("capability_disabled");
++
++        McClient? client = GetClient();
++        if (client is null)
++            return NotConnected();
++        if (!client.GetTerrainEnabled())
++            return MccMcpResult.Fail("feature_disabled");
++
++        try
++        {
++            var world = new MccBaritoneWorld(client);
++            var context = new CalculationContext(world, allowBreak: allowBreak, allowPlace: false, allowSprint: true);
++            Location pos = client.InvokeOnMainThread(client.GetCurrentLocation);
++            int sx = (int)Math.Floor(pos.X);
++            int sy = (int)Math.Floor(pos.Y);
++            int sz = (int)Math.Floor(pos.Z);
++            // The main world spawn currently reports the player 1-2 blocks
++            // above the visible support (server/client Y offset). Snap the
++            // planning start down to the first real support within 5 blocks
++            // so Baritone's canWalkOn(start.below) has a floor to stand on.
++            if (!world.GetBlockState(sx, sy - 1, sz).IsSolid)
++            {
++                for (int d = 1; d <= 5; d++)
++                {
++                    if (world.GetBlockState(sx, sy - d, sz).IsSolid)
++                    {
++                        sy = sy - d + 1;
++                        break;
++                    }
++                }
++            }
++            int gx = (int)Math.Floor(x);
++            int gy = (int)Math.Floor(y);
++            int gz = (int)Math.Floor(z);
++            Goal goal;
++            if (goalType is "portal" or "nether_portal")
++            {
++                // Baritone's #goto nether_portal builds a GoalComposite of
++                // every known portal block, so the pathfinder can choose any
++                // reachable portal instead of being trapped by the nearest
++                // (possibly unreachable) one.
++                var portalGoals = new List<Goal>();
++                int minY = Math.Max(world.MinY, sy - 48);
++                int maxY = Math.Min(world.MinY + world.Height - 1, sy + 16);
++                for (int px = sx - 64; px <= sx + 64; px++)
++                for (int pz = sz - 64; pz <= sz + 64; pz++)
++                for (int py = minY; py <= maxY; py++)
++                    if (world.GetBlockState(px, py, pz).Name == "NetherPortal")
++                        portalGoals.Add(new GoalTwoBlocks(px, py, pz));
++                if (portalGoals.Count == 0)
++                    return MccMcpResult.Ok(new { success = false, pathFound = false, type = "NO_PORTAL", goalType });
++                goal = new GoalComposite(portalGoals.ToArray());
++            }
++            else
++            {
++                goal = goalType == "twoBlocks"
++                    ? new GoalTwoBlocks(gx, gy, gz)
++                    : new GoalBlock(gx, gy, gz);
++            }
++            var start = new BetterBlockPos(sx, sy, sz);
++            var finder = new AStarPathFinder(start, sx, sy, sz, goal, new Favoring(null, context), context);
++            int effectiveTimeout = Math.Clamp(timeoutMs, 1000, 30000);
++            PathCalculationResult result = client.InvokeOnMainThread(
++                () => finder.Calculate(effectiveTimeout / 2, effectiveTimeout));
++            IPath? path = result.GetPath();
++            BlockState support = world.GetBlockState(sx, sy - 1, sz);
++            BlockState startBlock = world.GetBlockState(sx, sy, sz);
++            BlockState targetBlock = world.GetBlockState(gx, gy, gz);
++            var moveDebug = new Dictionary<string, double>();
++            foreach (Moves mv in MoveDefs.All)
++            {
++                var mr = new MutableMoveResult();
++                MoveDefs.Apply(context, mv, sx, sy, sz, mr);
++                if (mr.cost < ActionCosts.COST_INF)
++                    moveDebug[mv.ToString()] = Math.Round(mr.cost, 3);
++            }
++            object? positions = path is null
++                ? null
++                : path.Positions().Select(p => new { x = p.X, y = p.Y, z = p.Z }).ToArray();
++            return MccMcpResult.Ok(new
++            {
++                success = path is not null,
++                type = result.GetResultType().ToString(),
++                pathFound = path is not null,
++                start = new { x = pos.X, y = pos.Y, z = pos.Z },
++                planStart = new { x = sx, y = sy, z = sz },
++                target = new { x, y, z },
++                goalType = goalType ?? "block",
++                length = path?.Length() ?? 0,
++                nodes = path?.GetNumNodesConsidered() ?? 0,
++                cost = path?.TicksRemainingFrom(0),
++                destination = path is null ? null : new { x = path.GetDest().X, y = path.GetDest().Y, z = path.GetDest().Z },
++                debug = new
++                {
++                    support = new { name = support.Name, solid = support.IsSolid, top = support.CollisionTop, full = support.IsFullBlock },
++                    startBlock = new { name = startBlock.Name, solid = startBlock.IsSolid },
++                    targetBlock = new { name = targetBlock.Name, solid = targetBlock.IsSolid },
++                    startLoaded = world.IsLoaded(sx, sz),
++                    targetLoaded = world.IsLoaded(gx, gz),
++                    nodesExpanded = finder.NodesExpanded,
++                    bestNode = finder.MostRecentNode is { } bn ? new { x = bn.x, y = bn.y, z = bn.z } : null
++                    ,
++                    moves = moveDebug
++                },
++                positions
++            });
++        }
++        catch (Exception ex)
++        {
++            return MccMcpResult.Fail("internal_error", message: ex.Message);
++        }
++    }
++
++    public MccMcpResult BaritoneExecute(double x, double y, double z, string? goalType, bool allowBreak, int timeoutMs)
++    {
++        if (!IsCategoryEnabled(t => t.Movement))
++            return MccMcpResult.Fail("capability_disabled");
++        McClient? client = GetClient();
++        if (client is null)
++            return NotConnected();
++        if (!client.GetTerrainEnabled())
++            return MccMcpResult.Fail("feature_disabled");
++
++        try
++        {
++            var world = new MccBaritoneWorld(client);
++            var context = new CalculationContext(world, allowBreak: allowBreak, allowPlace: false, allowSprint: true);
++            Location pos0 = client.InvokeOnMainThread(client.GetCurrentLocation);
++            int sx = (int)Math.Floor(pos0.X);
++            int sy = (int)Math.Floor(pos0.Y);
++            int sz = (int)Math.Floor(pos0.Z);
++            if (!world.GetBlockState(sx, sy - 1, sz).IsSolid)
++            {
++                for (int d = 1; d <= 5; d++)
++                {
++                    if (world.GetBlockState(sx, sy - d, sz).IsSolid)
++                    {
++                        sy = sy - d + 1;
++                        break;
++                    }
++                }
++            }
++            int gx = (int)Math.Floor(x);
++            int gy = (int)Math.Floor(y);
++            int gz = (int)Math.Floor(z);
++            Goal goal;
++            if (goalType is "portal" or "nether_portal")
++            {
++                var portalGoals = new List<Goal>();
++                int minY = Math.Max(world.MinY, sy - 48);
++                int maxY = Math.Min(world.MinY + world.Height - 1, sy + 16);
++                for (int px = sx - 64; px <= sx + 64; px++)
++                for (int pz = sz - 64; pz <= sz + 64; pz++)
++                for (int py = minY; py <= maxY; py++)
++                    if (world.GetBlockState(px, py, pz).Name == "NetherPortal")
++                        portalGoals.Add(new GoalTwoBlocks(px, py, pz));
++                if (portalGoals.Count == 0)
++                    return MccMcpResult.Ok(new { success = false, pathFound = false, reason = "no_portal", goalType });
++                goal = new GoalComposite(portalGoals.ToArray());
++            }
++            else
++            {
++                goal = goalType == "twoBlocks" ? new GoalTwoBlocks(gx, gy, gz) : new GoalBlock(gx, gy, gz);
++            }
++            var finder = new AStarPathFinder(new BetterBlockPos(sx, sy, sz), sx, sy, sz, goal,
++                new Favoring(null, context), context);
++            int effectiveTimeout = Math.Clamp(timeoutMs, 3000, 90000);
++            PathCalculationResult result = client.InvokeOnMainThread(
++                () => finder.Calculate(effectiveTimeout / 2, effectiveTimeout / 2));
++            IPath? path = result.GetPath();
++            if (path is null)
++            {
++                return MccMcpResult.Ok(new
++                {
++                    success = false,
++                    pathFound = false,
++                    type = result.GetResultType().ToString(),
++                    start = new { x = pos0.X, y = pos0.Y, z = pos0.Z },
++                    target = new { x, y, z }
++                });
++            }
++
++            List<BetterBlockPos> nodes = path.Positions();
++            string startDimension = World.GetDimension().Name;
++            int index = 0;
++            long startTick = Environment.TickCount64;
++            string reason = "timeout";
++            bool reachedNether = false;
++            while (Environment.TickCount64 - startTick < effectiveTimeout)
++            {
++                Location pos = client.GetCurrentLocation();
++                if (client.GetHealth() <= 0f)
++                {
++                    reason = "dead";
++                    break;
++                }
++                if (World.GetDimension().Name != startDimension)
++                {
++                    reason = "dimension_changed";
++                    reachedNether = true;
++                    break;
++                }
++                if (client.GetWorld().GetBlock(new Location(pos.X, pos.Y, pos.Z)).Type == Material.NetherPortal)
++                {
++                    reason = "inside_portal";
++                    reachedNether = true;
++                    break;
++                }
++                while (index < nodes.Count)
++                {
++                    BetterBlockPos n = nodes[index];
++                    double hx = n.X + 0.5 - pos.X;
++                    double hz = n.Z + 0.5 - pos.Z;
++                    double hy = n.Y - pos.Y;
++                    if (Math.Sqrt(hx * hx + hz * hz) < 0.6 && Math.Abs(hy) < 0.8)
++                        index++;
++                    else
++                        break;
++                }
++                if (index >= nodes.Count)
++                {
++                    reason = "path_done";
++                    reachedNether = true;
++                    break;
++                }
++                BetterBlockPos targetNode = nodes[index];
++                double dx = targetNode.X + 0.5 - pos.X;
++                double dz = targetNode.Z + 0.5 - pos.Z;
++                double dy = targetNode.Y - pos.Y;
++                double horiz = Math.Sqrt(dx * dx + dz * dz);
++                float yaw = (float)(-Math.Atan2(dx, dz) / Math.PI * 180.0);
++                bool forward = horiz > 0.12;
++                bool jump = dy > 0.45;
++                float moveYaw = yaw;
++                if (!forward && dy < -0.2)
++                {
++                    bool found = false;
++                    for (int j = index + 1; j < nodes.Count && j <= index + 8; j++)
++                    {
++                        double fx = nodes[j].X + 0.5 - pos.X;
++                        double fz = nodes[j].Z + 0.5 - pos.Z;
++                        if (Math.Sqrt(fx * fx + fz * fz) > 0.35)
++                        {
++                            moveYaw = (float)(-Math.Atan2(fx, fz) / Math.PI * 180.0);
++                            forward = true;
++                            found = true;
++                            break;
++                        }
++                    }
++                    if (!found)
++                    {
++                        BetterBlockPos pathGoal = path.GetDest();
++                        double gx0 = pathGoal.X + 0.5 - pos.X;
++                        double gz0 = pathGoal.Z + 0.5 - pos.Z;
++                        if (Math.Sqrt(gx0 * gx0 + gz0 * gz0) > 0.35)
++                        {
++                            moveYaw = (float)(-Math.Atan2(gx0, gz0) / Math.PI * 180.0);
++                            forward = true;
++                        }
++                    }
++                }
++                client.SetManualInput(true, forward, jump, true, false, moveYaw);
++                Thread.Sleep(50);
++            }
++            client.SetManualInput(false, false, false, false, false, 0f);
++            Location finalPos = client.GetCurrentLocation();
++            return MccMcpResult.Ok(new
++            {
++                success = reachedNether,
++                pathFound = true,
++                reason,
++                type = result.GetResultType().ToString(),
++                start = new { x = pos0.X, y = pos0.Y, z = pos0.Z },
++                final = new { x = finalPos.X, y = finalPos.Y, z = finalPos.Z },
++                target = new { x, y, z },
++                dimension = World.GetDimension().Name,
++                length = path.Length(),
++                stepsDone = index
++            });
++        }
++        catch (Exception ex)
++        {
++            return MccMcpResult.Fail("internal_error", message: ex.Message);
++        }
++    }
++
++    public MccMcpResult BaritoneGoto(double x, double y, double z, bool allowUnsafe, int timeoutMs)
++    {
++        if (!IsCategoryEnabled(t => t.Movement))
++            return MccMcpResult.Fail("capability_disabled");
++
++        McClient? client = GetClient();
++        if (client is null)
++            return NotConnected();
++        if (!client.GetTerrainEnabled())
++            return MccMcpResult.Fail("feature_disabled");
++
++        try
++        {
++            object result = new BaritoneNavigator(client, x, y, z, allowUnsafe, timeoutMs).Run();
++            return MccMcpResult.Ok(result);
++        }
++        catch (Exception ex)
++        {
++            return MccMcpResult.Fail("internal_error", message: ex.Message);
++        }
++    }
++
+     public MccMcpResult MoveTo(double x, double y, double z, bool allowUnsafe, bool allowDirectTeleport, int maxOffset, int minOffset, int timeoutMs)
+     {
+         if (!IsCategoryEnabled(t => t.Movement))
+@@ -1304,6 +1635,19 @@ public sealed class MccMcpCapabilities : IMccMcpCapabilities
          Location goal = new(x, y, z);
          Location startLocation = client.InvokeOnMainThread(client.GetCurrentLocation);
          TimeSpan? timeout = timeoutMs > 0 ? TimeSpan.FromMilliseconds(timeoutMs) : null;
@@ -3450,7 +3896,7 @@ index a0fd4310..e65c3ab0 100644
  
          int verifyWaitMs = GetArrivalWaitMs(timeoutMs);
 diff --git a/MinecraftClient/Mcp/MccMcpToolSet.cs b/MinecraftClient/Mcp/MccMcpToolSet.cs
-index 84305e34..6f7eeeaa 100644
+index 84305e34..92741733 100644
 --- a/MinecraftClient/Mcp/MccMcpToolSet.cs
 +++ b/MinecraftClient/Mcp/MccMcpToolSet.cs
 @@ -177,6 +177,12 @@ public sealed class MccMcpToolSet
@@ -3466,6 +3912,43 @@ index 84305e34..6f7eeeaa 100644
      [McpServerTool(Name = "mcc_change_hotbar_slot"), Description("Change active hotbar slot (1-9).")]
      public object ChangeHotbarSlot(int slot)
      {
+@@ -267,6 +273,24 @@ public sealed class MccMcpToolSet
+         return capabilities.MoveTo(x, y, z, allowUnsafe, allowDirectTeleport, maxOffset, minOffset, timeoutMs);
+     }
+ 
++    [McpServerTool(Name = "mcc_baritone_goto"), Description("Independent Baritone-style navigation with own pathfinding and movement input.")]
++    public object BaritoneGoto(double x, double y, double z, bool allowUnsafe = false, int timeoutMs = 60000)
++    {
++        return capabilities.BaritoneGoto(x, y, z, allowUnsafe, timeoutMs);
++    }
++
++    [McpServerTool(Name = "mcc_baritone_plan"), Description("Run the ported Baritone A* pathfinder against the live MCC world and return the planned path without moving.")]
++    public object BaritonePlan(double x, double y, double z, string? goalType = "block", bool allowBreak = false, int timeoutMs = 5000)
++    {
++        return capabilities.BaritonePlan(x, y, z, goalType, allowBreak, timeoutMs);
++    }
++
++    [McpServerTool(Name = "mcc_baritone_execute"), Description("Plan with the ported Baritone A* and follow the path with direct input (temporary executor until PathExecutor is ported).")]
++    public object BaritoneExecute(double x, double y, double z, string? goalType = "block", bool allowBreak = false, int timeoutMs = 60000)
++    {
++        return capabilities.BaritoneExecute(x, y, z, goalType, allowBreak, timeoutMs);
++    }
++
+     [McpServerTool(Name = "mcc_move_to_player"), Description("Locate a tracked player entity, request movement/pathing, and verify arrival.")]
+     public object MoveToPlayer(string playerName, bool allowUnsafe = false, bool allowDirectTeleport = false, int maxOffset = 0, int minOffset = 0, int timeoutMs = 0)
+     {
+diff --git a/MinecraftClient/MinecraftClient.csproj b/MinecraftClient/MinecraftClient.csproj
+index 85d23745..835a6e29 100644
+--- a/MinecraftClient/MinecraftClient.csproj
++++ b/MinecraftClient/MinecraftClient.csproj
+@@ -109,4 +109,7 @@
+       <CustomToolNamespace>MinecraftClient</CustomToolNamespace>
+     </EmbeddedResource>
+   </ItemGroup>
++  <ItemGroup>
++    <Compile Include="..\..\baritone-port\Baritone\**\*.cs" Link="BaritonePort\%(RecursiveDir)%(Filename)%(Extension)" />
++  </ItemGroup>
+ </Project>
 diff --git a/MinecraftClient/Protocol/Handlers/Protocol18.cs b/MinecraftClient/Protocol/Handlers/Protocol18.cs
 index e0508513..50460a58 100644
 --- a/MinecraftClient/Protocol/Handlers/Protocol18.cs

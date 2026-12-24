@@ -6,6 +6,18 @@
 
 > 只在你明确要求时启动机器人。仓库不包含任何真实服务器密码、账号、token、基地坐标或地标数据；部署前请填入你自己的配置。
 
+## 版本 v0.9.0-baritone-port
+
+本版本把 Baritone 1.21.11 的源码接入仓库，并开始做独立于 MCC 寻路的 C# 移植：
+
+- `vendor/baritone/`：Baritone 1.21.11 原始源码（MeteorDevelopment/baritone，commit `048a403d`，LGPL-3.0，见 `THIRD_PARTY_NOTICES.md`）。
+- `baritone-port/`：逐类移植的 C# 版本；已移植 goals、PathNode/BinaryHeapOpenSet、BlockState/CalculationContext/MovementHelper、MovementTraverse/Ascend/Descend/Fall/Downward/Pillar 的 cost、Path/CutoffPath、AbstractNodeCostSearch、AStarPathFinder，以及合成世界的 A* 测试。
+- MCC 侧新增 `MccBaritoneWorld` 适配和 MCP 工具：
+  - `mcc_baritone_plan`：用移植的 Baritone A* 在实时世界规划并返回路径；
+  - `mcc_baritone_execute`：临时执行器（非原版 `PathExecutor`，后续替换）。
+- 当前状态：A* 已在实时世界找到传送门路径（`SUCCESS_TO_GOAL`，约 47 段、2198 节点）；但执行层仍有问题，5 次进传送门验收全部失败。原版 `PathExecutor`、`MovementDiagonal/Parkour` 和全部 Baritone 命令尚未移植完。
+- 旧的自己写的 `BaritoneNavigator` 不再作为目标，后续删除。
+
 ## 组件
 
 ```
@@ -21,6 +33,8 @@ DSH 插件 (plugin/) ── HTTP ── 云端 hub (cloud/) ── WebSocket ─
 | `cloud/` | Node 22 云端 hub：plan/memory/accounts/jobs、状态持久化、runner 中继（REST + WebSocket） |
 | `dashboard/` | 本地只读网页（默认 `127.0.0.1:8899`）：实时状态 + 可视化地图 |
 | `patches/minecraft-console-client/` | 对上游 MCC 的补丁 + 新增 bot（`Ai2b2t.cs`）；MCC 本体不在此仓库 |
+| `baritone-port/` | 独立的 Baritone C# 移植（原版逻辑；与 MCC 寻路分开） |
+| `vendor/baritone/` | Baritone 1.21.11 原始源码（LGPL-3.0） |
 | `scripts/` | runner 启停、Xaero 地标导入 |
 | `contract/protocol.md` | 插件 ↔ hub ↔ runner 的线协议与数据模型 |
 | `config/`、`examples/` | 配置样例（不含真实密钥） |
@@ -61,17 +75,17 @@ DSH 插件 (plugin/) ── HTTP ── 云端 hub (cloud/) ── WebSocket ─
 
 ### 1. 编译带补丁的 MCC
 
-本仓库不复制上游 MCC 源码；请克隆上游并应用补丁：
+本仓库不复制上游 MCC 源码；请把上游克隆到本仓库根目录下的 `Minecraft-Console-Client/`（补丁里的 csproj 会引用同级的 `baritone-port/`），并应用补丁：
 
 ```bash
-git clone https://github.com/MCCTeam/Minecraft-Console-Client.git
+git clone https://github.com/MCCTeam/Minecraft-Console-Client.git Minecraft-Console-Client
 cd Minecraft-Console-Client
 git checkout f2d75155e3df703b61ca5bf6c72b9ebd79c5ae74
 git submodule update --init --recursive
 git apply --binary /path/to/ai-2b2t/patches/minecraft-console-client/mcc-ai2b2t.patch
 ```
 
-补丁会新增 `MinecraftClient/ChatBots/Ai2b2t.cs`、`G_ues的机器人.cs`，并修改协议/物理/寻路/MCP/翻译等文件。然后发布：
+补丁会新增 `MinecraftClient/ChatBots/Ai2b2t.cs`、`G_ues的机器人.cs`，并修改协议/物理/寻路/MCP/翻译等文件；`MinecraftClient.csproj` 还会链接 `../baritone-port/Baritone`。然后发布：
 
 ```bash
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1

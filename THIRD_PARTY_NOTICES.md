@@ -10,6 +10,16 @@
   `patches/minecraft-console-client/LICENSE.md`.
 - Files added or modified by the patch are provided under CDDL 1.0.
 
+## Baritone
+
+- Project: https://github.com/MeteorDevelopment/baritone
+- Branch/commit vendored under `vendor/baritone/`: `1.21.11` / `048a403de15e127ad719cb3fb2ac8e2e317ff2c3`
+- License: GNU Lesser General Public License v3.0 (LGPL-3.0) with the
+  Baritone anime exception; see `vendor/baritone/LICENSE`.
+- The C# port under `baritone-port/` is derived from the Baritone source and
+  is provided under the same LGPL-3.0 terms. Original file/class structure and
+  attribution are retained where applicable.
+
 ## Node dependencies
 
 The Node packages are installed by `npm` and are not vendored in this repository:
