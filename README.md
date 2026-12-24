@@ -18,6 +18,12 @@
 - 当前状态：A* 已在实时世界找到传送门路径（`SUCCESS_TO_GOAL`，约 47 段、2198 节点）；但执行层仍有问题，5 次进传送门验收全部失败。原版 `PathExecutor`、`MovementDiagonal/Parkour` 和全部 Baritone 命令尚未移植完。
 - 旧的自己写的 `BaritoneNavigator` 不再作为目标，后续删除。
 
+### v0.9.1-y-offset
+
+- 客户端物理层增加“脚在实心方块内就抬到方块顶”的 unstick（最多抬 3 格）；出生点实测：玩家 `y=321`、`world_block_at(321)=Air`、`world_block_at(320)=Obsidian`。
+- 修复后 Baritone 适配器的 `planStart` 与玩家坐标对齐（`y=321`），A* 能规划到传送门的 85 段路径（6670 节点）。
+- 执行层仍有问题：临时执行器只走约 2 个节点、随后超时/被服务器拉回；5 次进传送门验收尚未重新跑，原版 `PathExecutor` 与全部命令仍未移植完。
+
 ## 组件
 
 ```
